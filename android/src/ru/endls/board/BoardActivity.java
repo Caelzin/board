@@ -28,7 +28,10 @@ public final class BoardActivity extends Activity {
     public void onCreate(Bundle state) {
         super.onCreate(state);
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.rgb(31, 57, 78));
+        root.setBackgroundColor(Color.rgb(246, 247, 244));
+        getWindow().getDecorView().setSystemUiVisibility(
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        );
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets edges = insets.getInsets(
@@ -100,6 +103,13 @@ public final class BoardActivity extends Activity {
     private void load() {
         error.setVisibility(View.GONE);
         board.loadUrl(HOME);
+    }
+
+    @Override
+    public void onBackPressed() {
+        board.evaluateJavascript("Boolean(window.closeBoardOverlay && window.closeBoardOverlay())", result -> {
+            if (!"true".equals(result)) super.onBackPressed();
+        });
     }
 
     @Override

@@ -3,28 +3,49 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
-  <meta name="theme-color" content="#f5f6f8">
+  <meta name="theme-color" content="#f6f7f4">
   <title>Доски</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header id="top" hidden>
-    <a class="brand" href="/">Доски</a>
-    <select id="boards" aria-label="Выбрать доску"></select>
-    <button id="new-board" class="quiet" type="button">＋ Доска</button>
-    <button id="account" class="quiet push" type="button">Аккаунт</button>
-  </header>
-  <p id="status" role="status" hidden></p>
-  <main>
-    <form id="login" hidden>
-      <h1>Вход в доски</h1>
-      <label>Логин<input name="name" autocomplete="username" required></label>
-      <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
-      <button class="primary">Войти</button>
-    </form>
-    <section id="workspace" hidden></section>
-  </main>
+  <div id="shell">
+    <aside id="sidebar" aria-label="Навигация" hidden>
+      <div class="sidebar-heading">
+        <h2 id="sidebar-title">Доски</h2>
+        <button id="close-drawer" class="icon-button" type="button" aria-label="Закрыть меню">×</button>
+      </div>
+      <div class="board-navigation">
+        <nav id="boards" aria-labelledby="sidebar-title"></nav>
+        <button id="new-board" type="button">＋ Добавить</button>
+      </div>
+      <footer class="sidebar-footer">
+        <button id="account" type="button" aria-expanded="false" aria-controls="profile-menu">
+          <span id="profile-initial" aria-hidden="true"></span>
+          <span id="profile-name"></span>
+          <span aria-hidden="true">⋯</span>
+        </button>
+        <div id="profile-menu" hidden>
+          <button id="account-settings" type="button">Настройки аккаунта</button>
+          <button id="administration" type="button">Администрирование</button>
+          <button id="logout" type="button">Выйти</button>
+        </div>
+      </footer>
+    </aside>
+    <div id="page">
+      <p id="status" role="status" hidden></p>
+      <main>
+        <form id="login" hidden>
+          <h1>Вход в доски</h1>
+          <label>Логин<input name="name" autocomplete="username" required></label>
+          <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+          <button class="primary">Войти</button>
+        </form>
+        <section id="workspace" hidden></section>
+      </main>
+    </div>
+  </div>
+  <dialog id="drawer" aria-labelledby="sidebar-title"></dialog>
   <dialog id="dialog"></dialog>
 </body>
 </html>

@@ -1,7 +1,12 @@
 const find = selector => document.querySelector(selector);
 const workspace = find("#workspace");
 const dialog = find("#dialog");
-const chooser = find("#boards");
+const boardList = find("#boards");
+const sidebar = find("#sidebar");
+const drawer = find("#drawer");
+const profile = find("#account");
+const profileMenu = find("#profile-menu");
+const android = navigator.userAgent.includes(" EndlsBoard/1");
 const login = find("#login");
 const statusLine = find("#status");
 const cacheKey = "board:last";
@@ -14,6 +19,12 @@ let showDone = false;
 let draftBlocked = false;
 let offlineReady = false;
 let drag = null;
+let mobileView = null;
+
+if (android) {
+  document.documentElement.classList.add("android");
+  drawer.append(sidebar);
+}
 
 function element(tag, value = "", className = "") {
   const item = document.createElement(tag);
@@ -48,7 +59,7 @@ async function api(url, method = "GET", data = null) {
 
 function cache() {
   try {
-    localStorage.setItem(cacheKey, JSON.stringify({ session, board }));
+    localStorage.setItem(cacheKey, JSON.stringify({ session, board, mobileView }));
   } catch {
     // The board still works when storage is disabled.
   }
@@ -67,8 +78,10 @@ function readDraft(account = session) {
 function signedOut() {
   session = null;
   board = null;
+  mobileView = null;
   try { localStorage.removeItem(cacheKey); } catch {}
   if (dialog.open) dialog.close();
+  closeNavigation();
   render();
 }
 
@@ -265,13 +278,19 @@ async function logout() {
   } catch (error) { report(error); }
 }
 
-function accountMenu() {
-  const actions = [button("Выйти", logout)];
-  if (!offline) {
-    actions.unshift(button("Изменить логин", () => accountForm(true)), button("Сменить пароль", () => accountForm(false)));
-    if (session.admin) actions.unshift(button("Пользователи", adminUsers));
-  }
-  modal(session.name, [], null, actions);
+function showProfileMenu(open) {
+  profileMenu.hidden = !open;
+  profile.setAttribute("aria-expanded", String(open));
+}
+
+function closeNavigation() {
+  showProfileMenu(false);
+  if (drawer.open) drawer.close();
+}
+
+function accountSettings() {
+  modal("Настройки аккаунта", [], null, [button("Изменить логин", () => accountForm(true)),
+    button("Сменить пароль", () => accountForm(false))]);
 }
 
 async function adminUsers() {
@@ -476,7 +495,7 @@ function move(destination, target) {
       return;
     }
     origin.column = destination.column;
-    origin.lane = destination.lane;
+    origin.lane = destination.lane || origin.lane;
     content.cards.splice(content.cards.indexOf(origin), 1);
     const position = content.cards.findIndex(item => item.id === target?.id);
     content.cards.splice(position < 0 ? content.cards.length : position, 0, origin);
@@ -530,12 +549,13 @@ function touchHandle(source, label) {
     if (drag !== source) return;
     hovered?.classList.remove("over");
     const node = document.elementFromPoint(event.clientX, event.clientY);
-    hovered = node?.closest(source.task ? ".sublist li, .card" : ".card, .cell");
+    hovered = node?.closest(source.task ? ".sublist li, .card" : ".card, .cell, .mobile-column");
     if (hovered?.boardDrop) hovered.classList.add("over");
-    const scroller = handle.closest(".scroller");
+    const scroller = android ? node?.closest(".mobile-columns") : handle.closest(".scroller");
     const bounds = scroller?.getBoundingClientRect();
     if (bounds && event.clientX > bounds.right - 32) scroller.scrollLeft += 22;
     if (bounds && event.clientX < bounds.left + 32) scroller.scrollLeft -= 22;
+    if (android && event.clientY > innerHeight - 38) window.scrollBy(0, 20);
   };
   handle.onpointerup = () => {
     if (drag === source && hovered?.boardDrop) move(hovered.boardDrop.destination, hovered.boardDrop.target);
@@ -552,9 +572,17 @@ function cardView(card) {
   heading.append(title);
   if (canEdit() && !card.done) heading.append(touchHandle({ card: card.id }, "Перетащить карточку"));
   item.append(heading);
-  const meta = [card.due && new Date(card.due + "T12:00:00").toLocaleDateString("ru", { day: "numeric", month: "short" }),
-    card.subtasks.length && card.subtasks.filter(task => task.done).length + "/" + card.subtasks.length].filter(Boolean);
-  if (meta.length && !card.done) item.append(element("p", meta.join(" · ")));
+  if (!card.done && (card.assignee || card.due || card.subtasks.length)) {
+    const meta = element("div", "", "card-meta");
+    if (card.assignee) meta.append(element("span", card.assignee, "card-assignee"));
+    if (card.due) meta.append(element("span", new Date(card.due + "T12:00:00").toLocaleDateString("ru", { day: "numeric", month: "short" })));
+    if (card.subtasks.length) {
+      const progress = element("span", card.subtasks.filter(task => task.done).length + "/" + card.subtasks.length);
+      progress.setAttribute("aria-label", "Выполнено подзадач " + progress.textContent);
+      meta.append(progress);
+    }
+    item.append(meta);
+  }
   if (card.subtasks.length && !card.done) {
     const list = element("ul", "", "sublist");
     for (const task of card.subtasks) {
@@ -602,84 +630,199 @@ function cardView(card) {
   }
   return item;
 }
-function render() {
-  login.hidden = !!session;
-  find("#top").hidden = !session;
-  workspace.hidden = !session;
-  chooser.replaceChildren();
+function renderNavigation() {
+  sidebar.hidden = !session;
+  const focused = boardList.contains(document.activeElement) ? document.activeElement.href : null;
+  boardList.replaceChildren();
   if (!session) return;
-  for (const item of session.boards) chooser.add(new Option(item.title, item.id));
-  chooser.value = board?.id || "";
-  find("#new-board").disabled = offline;
-  if (!board) {
-    workspace.replaceChildren(element("h1", "Доски"),
-      element("p", "Создай доску или попроси владельца открыть доступ."));
-    return;
+  for (const item of session.boards) {
+    const link = element("a", item.title, "board-link");
+    link.href = "/?board=" + encodeURIComponent(item.id);
+    if (item.id === board?.id) link.setAttribute("aria-current", "page");
+    link.onclick = event => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (item.id === board?.id) { closeNavigation(); return; }
+      if (offline) { closeNavigation(); notice("Эту доску можно открыть после подключения."); return; }
+      if (saving) return;
+      closeNavigation();
+      sync(item.id).then(() => {
+        if (board?.id === item.id) history.replaceState(null, "", link.href);
+      }).catch(report);
+    };
+    boardList.append(link);
+    if (link.href === focused) link.focus({ preventScroll: true });
   }
-  const { title, lanes, columns, cards } = board.content;
-  const toolbar = element("div", "", "toolbar");
-  toolbar.append(element("h1", title));
-  toolbar.append(button("Настройки", boardMenu, "quiet"));
-  toolbar.lastElementChild.setAttribute("aria-label", "Меню доски");
-  workspace.replaceChildren(toolbar);
+  find("#new-board").disabled = offline;
+  find("#profile-name").textContent = session.name;
+  find("#profile-initial").textContent = Array.from(session.name)[0]?.toUpperCase() || "";
+  profile.setAttribute("aria-label", "Профиль: " + session.name);
+  find("#account-settings").disabled = offline;
+  find("#administration").hidden = !session.admin;
+  find("#administration").disabled = offline;
+}
+
+function drawerButton() {
+  const trigger = button("", () => {
+    drawer.showModal();
+    trigger.setAttribute("aria-expanded", "true");
+  }, "icon-button burger");
+  trigger.id = "open-drawer";
+  trigger.setAttribute("aria-label", "Открыть меню");
+  trigger.setAttribute("aria-controls", "drawer");
+  trigger.setAttribute("aria-expanded", String(drawer.open));
+  trigger.append(element("span"));
+  return trigger;
+}
+
+function configureGroup(key, group) {
+  const label = key === "columns" ? "столбец " : "дорожку ";
+  const action = button("⋯", () => editGroup(key, group.id), "icon-button group-action");
+  action.setAttribute("aria-label", "Настроить " + label + group.title);
+  return action;
+}
+
+function laneSeparator(lane) {
+  const row = element("div", "", "lane-heading");
+  const caption = element("div", "", "lane-caption");
+  caption.append(element("h2", lane.title));
+  if (canEdit()) caption.append(configureGroup("lanes", lane));
+  row.append(caption);
+  return row;
+}
+
+function boardCell(column, lane, entries) {
+  const cell = element("section", "", "cell");
+  cell.setAttribute("aria-label", lane.title + " · " + column.title);
+  const own = entries.filter(item => item.column === column.id && item.lane === lane.id);
+  for (const card of own.filter(item => !item.done)) cell.append(cardView(card));
+  if (showDone) {
+    const completed = own.filter(item => item.done).sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
+    for (const card of completed) cell.append(cardView(card));
+  }
+  if (canEdit()) {
+    cell.append(button("＋ Карточка", () => ask("Новая карточка", "", name => change(next => {
+      next.cards.push(makeCard(column.id, lane.id, name));
+    }))));
+    dropzone(cell, { column: column.id, lane: lane.id });
+  }
+  return cell;
+}
+
+function renderTable(columns, lanes, cards) {
   const scroller = element("div", "", "scroller");
   const grid = element("div", "", "grid");
-  grid.style.gridTemplateColumns = "minmax(5.5rem, 8rem) repeat(" + columns.length + ", minmax(13rem, 1fr))";
-  grid.append(element("div", "Дорожка", "column-heading grid-corner"));
+  grid.style.gridTemplateColumns = "repeat(" + columns.length + ", minmax(13rem, 1fr))";
   for (const column of columns) {
     const heading = element("div", "", "column-heading");
     heading.append(element("h2", column.title));
-    if (canEdit()) {
-      const tune = button("⋯", () => editGroup("columns", column.id), "quiet");
-      tune.setAttribute("aria-label", "Настроить столбец " + column.title);
-      heading.append(tune);
-    }
+    if (canEdit()) heading.append(configureGroup("columns", column));
     grid.append(heading);
   }
   for (const lane of lanes) {
-    const heading = element("div", "", "lane-heading");
-    heading.append(element("h2", lane.title));
-    if (canEdit()) {
-      const tune = button("⋯", () => editGroup("lanes", lane.id), "quiet");
-      tune.setAttribute("aria-label", "Настроить дорожку " + lane.title);
-      heading.append(tune);
-    }
-    grid.append(heading);
-    for (const column of columns) {
-      const cell = element("section", "", "cell");
-      cell.setAttribute("aria-label", lane.title + " · " + column.title);
-      const entries = cards.filter(item => item.column === column.id && item.lane === lane.id);
-      for (const card of entries.filter(item => !item.done)) cell.append(cardView(card));
-      if (showDone) {
-        const completed = entries.filter(item => item.done)
-          .sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
-        for (const card of completed) cell.append(cardView(card));
-      }
-      if (canEdit()) {
-        cell.append(button("＋ Карточка", () => ask("Новая карточка", "", name => change(next => {
-          next.cards.push(makeCard(column.id, lane.id, name));
-        }))));
-        dropzone(cell, { column: column.id, lane: lane.id });
-      }
-      grid.append(cell);
-    }
+    grid.append(laneSeparator(lane));
+    for (const column of columns) grid.append(boardCell(column, lane, cards));
   }
   scroller.append(grid);
-  workspace.append(scroller);
+  return scroller;
 }
 
-chooser.onchange = () => {
-  if (!saving && !offline) sync(chooser.value).catch(report);
-  else chooser.value = board?.id || "";
-};
-find("#new-board").onclick = () => ask("Новая доска", "", async title => {
-  try {
-    const result = await api("boards", "POST", { title });
-    await sync(result.id);
-    return true;
-  } catch (error) { report(error); return false; }
+function renderAndroid(columns, lanes, cards) {
+  const view = element("div", "", "mobile-board");
+  const strip = element("div", "", "mobile-strip");
+  const tabs = element("nav", "", "mobile-columns");
+  tabs.setAttribute("aria-label", "Столбцы доски");
+  const selected = columns.find(column => mobileView?.board === board.id && column.id === mobileView.column) || columns[0];
+  mobileView = { board: board.id, column: selected.id };
+  for (const column of columns) {
+    const tab = button(column.title, () => {
+      if (column.id === selected.id) return;
+      mobileView = { board: board.id, column: column.id };
+      cache();
+      render();
+      find('.mobile-column[aria-pressed="true"]')?.focus({ preventScroll: true });
+    }, "mobile-column");
+    tab.setAttribute("aria-pressed", String(column.id === selected.id));
+    if (canEdit()) dropzone(tab, { column: column.id });
+    tabs.append(tab);
+  }
+  strip.append(tabs);
+  if (canEdit()) strip.append(configureGroup("columns", selected));
+  view.append(strip);
+  for (const lane of lanes) view.append(laneSeparator(lane), boardCell(selected, lane, cards));
+  requestAnimationFrame(() => {
+    const active = tabs.querySelector('[aria-pressed="true"]');
+    if (active && active.offsetLeft + active.offsetWidth > tabs.clientWidth) {
+      tabs.scrollLeft = active.offsetLeft + active.offsetWidth - tabs.clientWidth;
+    }
+  });
+  return view;
+}
+
+function render() {
+  login.hidden = !!session;
+  workspace.hidden = !session;
+  renderNavigation();
+  if (!session) return;
+  const toolbar = element("div", "", "toolbar");
+  if (android) toolbar.append(drawerButton());
+  toolbar.append(element("h1", board?.content.title || "Доски"));
+  if (!board) {
+    workspace.replaceChildren(toolbar, element("p", "Создай доску или попроси владельца открыть доступ.", "empty-board"));
+    return;
+  }
+  const settings = button("⚙", boardMenu, "icon-button board-settings");
+  settings.setAttribute("aria-label", "Меню доски");
+  toolbar.append(settings);
+  const { columns, lanes, cards } = board.content;
+  const previousScroll = workspace.querySelector(".scroller")?.scrollLeft || 0;
+  const content = android ? renderAndroid(columns, lanes, cards) : renderTable(columns, lanes, cards);
+  workspace.replaceChildren(toolbar, content);
+  if (!android) content.scrollLeft = previousScroll;
+}
+
+find("#close-drawer").onclick = closeNavigation;
+drawer.addEventListener("click", event => { if (event.target === drawer) closeNavigation(); });
+drawer.addEventListener("close", () => {
+  showProfileMenu(false);
+  const trigger = find("#open-drawer");
+  trigger?.setAttribute("aria-expanded", "false");
+  if (!dialog.open) trigger?.focus({ preventScroll: true });
 });
-find("#account").onclick = accountMenu;
+profile.onclick = () => showProfileMenu(profileMenu.hidden);
+document.addEventListener("click", event => {
+  if (!profileMenu.hidden && !event.target.closest(".sidebar-footer")) showProfileMenu(false);
+});
+function closeProfileMenu() {
+  if (profileMenu.hidden) return false;
+  showProfileMenu(false);
+  profile.focus({ preventScroll: true });
+  return true;
+}
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && closeProfileMenu()) event.preventDefault();
+});
+window.closeBoardOverlay = () => {
+  if (dialog.open) { dialog.close(); return true; }
+  if (closeProfileMenu()) return true;
+  if (drawer.open) { drawer.close(); return true; }
+  return false;
+};
+find("#account-settings").onclick = () => { closeNavigation(); accountSettings(); };
+find("#administration").onclick = () => { closeNavigation(); adminUsers(); };
+find("#logout").onclick = () => { closeNavigation(); logout(); };
+find("#new-board").onclick = () => {
+  if (saving) return;
+  closeNavigation();
+  ask("Новая доска", "", async title => {
+    try {
+      const result = await api("boards", "POST", { title });
+      await sync(result.id);
+      if (board?.id === result.id) history.replaceState(null, "", "/?board=" + encodeURIComponent(result.id));
+      return true;
+    } catch (error) { report(error); return false; }
+  });
+};
 login.onsubmit = async event => {
   event.preventDefault();
   const submit = login.querySelector("button");
@@ -688,7 +831,7 @@ login.onsubmit = async event => {
     await api("login", "POST", Object.fromEntries(new FormData(login)));
     login.reset();
     await sync(new URLSearchParams(location.search).get("board"));
-    if (navigator.userAgent.includes(" EndlsBoard/1")) location.reload();
+    if (android) location.reload();
   } catch (error) { report(error); }
   finally { submit.disabled = false; }
 };
@@ -696,7 +839,7 @@ login.onsubmit = async event => {
 try {
   const saved = JSON.parse(localStorage.getItem(cacheKey));
   if (saved?.session) {
-    ({ session, board } = saved);
+    ({ session, board, mobileView = null } = saved);
     offlineReady = !!session.accountId;
     const pending = readDraft();
     if (board && pending?.id === board.id) board.content = pending.content;
