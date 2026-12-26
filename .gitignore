@@ -1,0 +1,13 @@
+.agents/
+__pycache__/
+data/
+.gradle/
+build/
+*.apk
+*.jks
+*.p12
+*.idsig
+*.sqlite*
+.env*
+*.log
+deploy/local/

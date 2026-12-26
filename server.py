@@ -1,0 +1,367 @@
+"""Single-process kanban HTTP server backed by SQLite."""
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("BOARD_DATA", ROOT / "data"))
+SESSION_AGE = 30 * 86400
+PUBLIC_HOST = "board.endls.ru"
+LOGIN_FAILURES = {}
+
+
+@contextmanager
+def database():
+    connection = sqlite3.connect(DATA / "board.sqlite3", timeout=10)
+    connection.row_factory = sqlite3.Row
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+def password_hash(password, salt):
+    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
+
+
+def initialize():
+    DATA.mkdir(parents=True, exist_ok=True)
+    with database() as db:
+        db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, salt TEXT, hash TEXT);
+            CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, name TEXT, expires INTEGER);
+            CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, owner TEXT, revision INTEGER, content TEXT);
+            CREATE TABLE IF NOT EXISTS members (board TEXT, name TEXT, role TEXT, PRIMARY KEY(board,name));
+        """)
+        db.execute("BEGIN IMMEDIATE")
+        columns = {column["name"] for column in db.execute("PRAGMA table_info(users)")}
+        if "admin" not in columns:
+            db.execute("ALTER TABLE users ADD COLUMN admin INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+            db.execute("ALTER TABLE users ADD COLUMN account_id TEXT")
+            db.execute("UPDATE users SET account_id=lower(hex(randomblob(16)))")
+            db.execute("UPDATE users SET admin=1 WHERE name=(SELECT name FROM users ORDER BY name!='owner', rowid LIMIT 1)")
+
+
+def credentials(password):
+    if not isinstance(password, str) or not 12 <= len(password) <= 256:
+        raise ValueError()
+    salt = secrets.token_hex(16)
+    return salt, password_hash(password, salt)
+
+
+def account_name(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[\w.@-]{1,80}", name.strip()):
+        raise ValueError()
+    return name.strip()
+
+
+def user_exists(db, name):
+    return db.execute("SELECT 1 FROM users WHERE lower(name)=lower(?)", (name,)).fetchone()
+
+
+def insert_user(db, name, password):
+    salt, digest = credentials(password)
+    db.execute("INSERT INTO users (name,salt,hash,admin,account_id) VALUES (?,?,?,?,?)", (
+        name, salt, digest, not db.execute("SELECT 1 FROM users LIMIT 1").fetchone(), secrets.token_hex(16)
+    ))
+
+
+def save_user(name, password):
+    name = account_name(name)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if user_exists(db, name):
+            raise ValueError("Логин занят")
+        insert_user(db, name, password)
+
+
+def account_route(db, path, method, body, user, token):
+    name = user["name"]
+    if path == "/api/account" and method == "PUT":
+        previous = body.get("currentPassword")
+        if not isinstance(previous, str) or len(previous) > 256 or not hmac.compare_digest(
+            password_hash(previous, user["salt"]), user["hash"]
+        ):
+            return 403, {"error": "Текущий пароль неверен"}
+        updated = account_name(body.get("name", name))
+        if updated != name and db.execute("SELECT 1 FROM users WHERE lower(name)=lower(?) AND name!=?", (updated, name)).fetchone():
+            return 409, {"error": "Логин уже занят"}
+        if "password" in body:
+            salt, digest = credentials(body["password"])
+            db.execute("UPDATE users SET salt=?,hash=? WHERE name=?", (salt, digest, name))
+            db.execute("DELETE FROM sessions WHERE name=? AND token!=?", (name, token))
+        if updated != name:
+            db.execute("UPDATE users SET name=? WHERE name=?", (updated, name))
+            db.execute("UPDATE sessions SET name=? WHERE name=?", (updated, name))
+            db.execute("UPDATE boards SET owner=? WHERE owner=?", (updated, name))
+            db.execute("UPDATE members SET name=? WHERE name=?", (updated, name))
+        return 200, {"name": updated}
+    if path != "/api/admin/users":
+        return 404, {"error": "Маршрут не найден"}
+    if not user["admin"]:
+        return 403, {"error": "Требуются права администратора"}
+    if method == "GET":
+        return 200, {"users": [dict(row) for row in db.execute("SELECT name,admin,active FROM users ORDER BY name")]}
+    if method == "POST":
+        target = account_name(body["name"])
+        if user_exists(db, target):
+            return 409, {"error": "Логин уже занят"}
+        insert_user(db, target, body["password"])
+        return 201, {}
+    if method == "PUT":
+        target = db.execute("SELECT name,admin,active FROM users WHERE name=?", (body["name"],)).fetchone()
+        if not target:
+            return 404, {"error": "Пользователь не найден"}
+        if target["name"] == name:
+            return 403, {"error": "Для своего аккаунта используй настройки профиля"}
+        admin, active = body.get("admin", bool(target["admin"])), body.get("active", bool(target["active"]))
+        if not isinstance(admin, bool) or not isinstance(active, bool):
+            raise ValueError()
+        db.execute("UPDATE users SET admin=?,active=? WHERE name=?", (admin, active, target["name"]))
+        if "password" in body:
+            salt, digest = credentials(body["password"])
+            db.execute("UPDATE users SET salt=?,hash=? WHERE name=?", (salt, digest, target["name"]))
+        if not active or "password" in body or body.get("revoke") is True:
+            db.execute("DELETE FROM sessions WHERE name=?", (target["name"],))
+        return 200, {}
+    return 405, {"error": "Метод не поддерживается"}
+
+
+def valid_board(board):
+    if not isinstance(board, dict) or not isinstance(board.get("title"), str) or not 1 <= len(board["title"].strip()) <= 300:
+        return False
+    ids = {}
+    for key in ("columns", "lanes", "cards"):
+        items = board.get(key)
+        if not isinstance(items, list) or len(items) > 1000:
+            return False
+        ids[key] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                return False
+            ident, title = item.get("id"), item.get("title")
+            if not isinstance(ident, str) or not ident or ident in ids[key]:
+                return False
+            if not isinstance(title, str) or not title.strip() or len(title) > 300:
+                return False
+            ids[key].add(ident)
+    if not ids["columns"] or not ids["lanes"]:
+        return False
+    for card in board["cards"]:
+        if card.get("column") not in ids["columns"] or card.get("lane") not in ids["lanes"]:
+            return False
+        subtasks = card.get("subtasks", [])
+        if not isinstance(subtasks, list) or len(subtasks) > 200:
+            return False
+        if any(not isinstance(task, dict) or not isinstance(task.get("title"), str) or not task["title"].strip()
+               or not isinstance(task.get("id"), str) or not isinstance(task.get("done"), bool) for task in subtasks):
+            return False
+        if any(not isinstance(card.get(key, ""), str) for key in ("description", "assignee", "due")):
+            return False
+        if not isinstance(card.get("done", False), bool):
+            return False
+    return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 15
+
+    def send_data(self, status, content, mime, headers=None):
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(content)
+
+    def reply(self, status, data, headers=None):
+        self.send_data(status, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", headers)
+
+    def read_body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 < length <= 750_000 or self.headers.get_content_type() != "application/json":
+            raise ValueError()
+        result = json.loads(self.rfile.read(length))
+        if not isinstance(result, dict):
+            raise ValueError()
+        return result
+
+    def token(self):
+        cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        return hashlib.sha256(cookie["board_session"].value.encode()).hexdigest() if "board_session" in cookie else ""
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        static = {
+            "/": ("index.html", "text/html"),
+            "/app.js": ("app.js", "text/javascript"),
+            "/style.css": ("style.css", "text/css"),
+            "/sw.js": ("sw.js", "text/javascript"),
+        }
+        if path in static:
+            name, mime = static[path]
+            return self.send_data(200, (ROOT / "web" / name).read_bytes(), mime + "; charset=utf-8")
+        self.api()
+
+    do_POST = do_PUT = do_GET
+
+    def api(self):
+        path = urlsplit(self.path).path
+        if not path.startswith("/api/"):
+            return self.reply(404, {"error": "Страница не найдена"})
+        if self.command != "GET":
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host", "")
+            if origin not in {f"https://{PUBLIC_HOST}", f"http://{host}"} or (
+                origin == f"http://{host}" and host.split(":")[0] not in {"localhost", "127.0.0.1"}
+            ):
+                return self.reply(403, {"error": "Запрос с другого сайта"})
+        try:
+            body = self.read_body() if self.command != "GET" else {}
+            with database() as db:
+                if self.command != "GET":
+                    db.execute("BEGIN IMMEDIATE")
+                result = self.route(db, path, body)
+            self.reply(*result)
+        except (ValueError, KeyError, TypeError):
+            self.reply(400, {"error": "Некорректные данные"})
+        except sqlite3.OperationalError:
+            self.reply(503, {"error": "Хранилище временно недоступно"})
+
+    def route(self, db, path, body):
+        method = self.command
+        now = int(time.time())
+        if path == "/api/health" and method == "GET":
+            return 200, {"ok": True}
+        secure = "; Secure" if self.headers.get("Origin") == f"https://{PUBLIC_HOST}" else ""
+        cookie = "board_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}" + secure
+        if path == "/api/login" and method == "POST":
+            name, password = body.get("name"), body.get("password")
+            if not isinstance(name, str) or not isinstance(password, str) or len(password) > 256:
+                raise ValueError()
+            user = db.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+            key = name if user else None
+            count, reset = LOGIN_FAILURES.get(key, (0, now + 60))
+            if now >= reset:
+                count, reset = 0, now + 60
+            if count >= 8:
+                return 429, {"error": "Слишком много попыток. Попробуй через минуту."}
+            calculated = password_hash(password, user["salt"] if user else "00" * 16)
+            if not user or not user["active"] or not hmac.compare_digest(calculated, user["hash"]):
+                LOGIN_FAILURES[key] = (count + 1, reset)
+                return 401, {"error": "Неверный логин или пароль"}
+            LOGIN_FAILURES.pop(key, None)
+            token = secrets.token_urlsafe(32)
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            db.execute("DELETE FROM sessions WHERE expires<? OR token=?", (now, self.token()))
+            db.execute("INSERT INTO sessions VALUES (?,?,?)", (digest, name, now + SESSION_AGE))
+            return 200, {"name": name}, {"Set-Cookie": cookie.format(token, SESSION_AGE)}
+        if path == "/api/logout" and method == "POST":
+            db.execute("DELETE FROM sessions WHERE token=?", (self.token(),))
+            return 200, {}, {"Set-Cookie": cookie.format("", 0)}
+        token = self.token()
+        session = db.execute("""
+            SELECT u.* FROM sessions s JOIN users u ON u.name=s.name
+            WHERE s.token=? AND s.expires>? AND u.active=1
+        """, (token, now)).fetchone()
+        if not session:
+            return 401, {"error": "Войди в аккаунт"}
+        name = session["name"]
+        if path == "/api/account" or path.startswith("/api/admin/"):
+            return account_route(db, path, method, body, session, token)
+        if path == "/api/boards" and method == "GET":
+            rows = db.execute("""
+                SELECT b.id, b.content, CASE WHEN b.owner=? THEN 'owner' ELSE m.role END AS role
+                FROM boards b LEFT JOIN members m ON m.board=b.id AND m.name=?
+                WHERE b.owner=? OR m.name IS NOT NULL ORDER BY b.rowid
+            """, (name, name, name))
+            return 200, {"name": name, "admin": bool(session["admin"]), "accountId": session["account_id"], "boards": [
+                {"id": row["id"], "title": json.loads(row["content"])["title"], "role": row["role"]} for row in rows
+            ]}
+        if path == "/api/boards" and method == "POST":
+            ident = secrets.token_hex(12)
+            content = {
+                "title": body["title"],
+                "columns": [{"id": "todo", "title": "К работе"}, {"id": "doing", "title": "В работе"}],
+                "lanes": [{"id": "main", "title": "Основная"}],
+                "cards": [],
+            }
+            if not valid_board(content):
+                raise ValueError()
+            db.execute("INSERT INTO boards VALUES (?,?,?,?)", (ident, name, 1, json.dumps(content)))
+            return 201, {"id": ident}
+        parts = path.split("/")
+        if len(parts) != 4 or parts[2] != "boards":
+            return 404, {"error": "Маршрут не найден"}
+        ident = parts[3]
+        row = db.execute("""
+            SELECT b.*, CASE WHEN b.owner=? THEN 'owner' ELSE m.role END AS role
+            FROM boards b LEFT JOIN members m ON m.board=b.id AND m.name=? WHERE b.id=?
+        """, (name, name, ident)).fetchone()
+        if not row or not row["role"]:
+            return 404, {"error": "Доска недоступна"}
+        role = row["role"]
+        if method == "GET":
+            result = {"id": ident, "role": role, "revision": row["revision"], "content": json.loads(row["content"])}
+            if role == "owner":
+                result["members"] = [dict(member) for member in db.execute(
+                    "SELECT name,role FROM members WHERE board=? ORDER BY name", (ident,)
+                )]
+            return 200, result
+        if method == "PUT":
+            if role not in {"owner", "editor"}:
+                return 403, {"error": "Доска доступна только для просмотра"}
+            if body.get("revision") != row["revision"] and body.get("overwrite") is not True:
+                return 409, {"error": "Доску уже изменили. Обнови её и повтори действие."}
+            content = body["content"]
+            if not valid_board(content):
+                raise ValueError()
+            revision = row["revision"] + 1
+            db.execute("UPDATE boards SET content=?,revision=? WHERE id=?", (json.dumps(content), revision, ident))
+            return 200, {"revision": revision}
+        if method == "POST" and role == "owner":
+            member, access = body["name"], body["role"]
+            if access not in {"editor", "viewer", "none"} or member == name:
+                raise ValueError()
+            if access == "none":
+                db.execute("DELETE FROM members WHERE board=? AND name=?", (ident, member))
+            else:
+                if not db.execute("SELECT 1 FROM users WHERE name=?", (member,)).fetchone():
+                    return 404, {"error": "Пользователь не найден"}
+                db.execute("INSERT OR REPLACE INTO members VALUES (?,?,?)", (ident, member, access))
+            return 200, {}
+        return 403, {"error": "Недостаточно прав"}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--add-user")
+    parser.add_argument("--password-stdin", action="store_true")
+    options = parser.parse_args()
+    initialize()
+    if options.add_user:
+        import getpass
+        import sys
+        password = sys.stdin.readline().rstrip("\r\n") if options.password_stdin else getpass.getpass("Пароль: ")
+        save_user(options.add_user, password)
+    else:
+        ThreadingHTTPServer(("127.0.0.1", options.port), Handler).serve_forever()
