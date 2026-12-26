@@ -1,4 +1,4 @@
-const SHELL = "board-shell-v6";
+const SHELL = "board-shell-v8";
 const ASSETS = ["/", "/app.js", "/style.css"];
 
 self.addEventListener("install", event => {

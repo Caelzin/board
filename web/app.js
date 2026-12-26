@@ -6,7 +6,8 @@ const sidebar = find("#sidebar");
 const drawer = find("#drawer");
 const profile = find("#account");
 const profileMenu = find("#profile-menu");
-const android = navigator.userAgent.includes(" EndlsBoard/1");
+const android = / EndlsBoard\/[12]\b/.test(navigator.userAgent);
+const androidSSO = navigator.userAgent.includes(" EndlsBoard/2");
 const login = find("#login");
 const statusLine = find("#status");
 const cacheKey = "board:last";
@@ -20,6 +21,7 @@ let draftBlocked = false;
 let offlineReady = false;
 let drag = null;
 let mobileView = null;
+let ssoAvailable = false;
 
 if (android) {
   document.documentElement.classList.add("android");
@@ -289,8 +291,13 @@ function closeNavigation() {
 }
 
 function accountSettings() {
-  modal("Настройки аккаунта", [], null, [button("Изменить логин", () => accountForm(true)),
-    button("Сменить пароль", () => accountForm(false))]);
+  const actions = [button("Изменить логин", () => accountForm(true)),
+    button("Сменить пароль", () => accountForm(false))];
+  if (ssoAvailable) actions.push(button("Привязать Endls", () => {
+    modal("Привязать Endls", [field("Текущий пароль канбана", passwordInput("password", "current-password"))],
+      data => saveAccount("sso/link", "POST", data, result => { location.assign(result.url); return true; }));
+  }));
+  modal("Настройки аккаунта", [], null, actions);
 }
 
 async function adminUsers() {
@@ -852,7 +859,20 @@ sync(new URLSearchParams(location.search).get("board") || board?.id).catch(error
     signedOut();
     notice();
   } else report(error);
+}).finally(() => {
+  const url = new URL(location.href);
+  const outcome = url.searchParams.get("sso");
+  if (!outcome) return;
+  url.searchParams.delete("sso");
+  history.replaceState(null, "", url);
+  if (outcome !== "android") notice(outcome === "linked" ? "Аккаунт Endls привязан." : "Вход через Endls не завершён. Проверь привязку аккаунта и повтори.");
 });
+if (!android || androidSSO) api("sso").then(result => {
+  ssoAvailable = !android && result.enabled === true;
+  const link = find("#sso-login");
+  if (androidSSO) link.href = "/sso/android/start";
+  link.hidden = result.enabled !== true;
+}).catch(() => {});
 function retryDraft() {
   if (session && !saving && readDraft() && !draftBlocked) sync().catch(report);
 }

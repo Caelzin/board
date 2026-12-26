@@ -2,9 +2,11 @@ package ru.endls.board;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.ActivityNotFoundException;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.util.Base64;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -17,12 +19,17 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.view.View;
 import android.view.WindowInsets;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 
 public final class BoardActivity extends Activity {
     private static final String HOST = "board.endls.ru";
     private static final String HOME = "https://" + HOST + "/";
     private WebView board;
     private LinearLayout error;
+    private String exchangingVerifier;
 
     @Override
     public void onCreate(Bundle state) {
@@ -45,7 +52,7 @@ public final class BoardActivity extends Activity {
         board = new WebView(this);
         board.getSettings().setJavaScriptEnabled(true);
         board.getSettings().setDomStorageEnabled(true);
-        board.getSettings().setUserAgentString(board.getSettings().getUserAgentString() + " EndlsBoard/1");
+        board.getSettings().setUserAgentString(board.getSettings().getUserAgentString() + " EndlsBoard/2");
         board.getSettings().setAllowFileAccess(false);
         board.getSettings().setAllowContentAccess(false);
         CookieManager.getInstance().setAcceptThirdPartyCookies(board, false);
@@ -71,8 +78,13 @@ public final class BoardActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
-                if ("https".equals(url.getScheme()) && HOST.equals(url.getHost()) &&
-                    (url.getPort() == -1 || url.getPort() == 443)) return false;
+                if (isBoardUrl(url)) {
+                    if (request.isForMainFrame() && "/sso/android/start".equals(url.getPath())) {
+                        beginSignIn();
+                        return true;
+                    }
+                    return false;
+                }
                 if (request.isForMainFrame() && ("https".equals(url.getScheme()) || "http".equals(url.getScheme()))) {
                     Intent browse = new Intent(Intent.ACTION_VIEW, url);
                     if (browse.resolveActivity(getPackageManager()) != null) startActivity(browse);
@@ -92,12 +104,70 @@ public final class BoardActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
+                Uri page = Uri.parse(url);
+                if (exchangingVerifier != null && isBoardUrl(page) &&
+                    "android".equals(page.getQueryParameter("sso"))) {
+                    android.content.SharedPreferences store = getPreferences(MODE_PRIVATE);
+                    if (exchangingVerifier.equals(store.getString("sso_verifier", ""))) {
+                        store.edit().remove("sso_verifier").remove("sso_until").apply();
+                    }
+                    exchangingVerifier = null;
+                }
                 view.evaluateJavascript("document.getElementById('workspace') !== null", result -> {
                     if ("true".equals(result)) error.setVisibility(View.GONE);
                 });
             }
         });
-        if (state == null || board.restoreState(state) == null) load();
+        if (!finishSignIn(getIntent()) && (state == null || board.restoreState(state) == null)) load();
+    }
+
+    private boolean isBoardUrl(Uri url) {
+        return url != null && "https".equals(url.getScheme()) && HOST.equals(url.getHost()) &&
+            (url.getPort() == -1 || url.getPort() == 443);
+    }
+
+    private void beginSignIn() {
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        String verifier = Base64.encodeToString(random, Base64.NO_PADDING | Base64.NO_WRAP | Base64.URL_SAFE);
+        StringBuilder challenge = new StringBuilder(64);
+        try {
+            for (byte value : MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII))) {
+                challenge.append(Character.forDigit((value & 0xff) >>> 4, 16));
+                challenge.append(Character.forDigit(value & 15, 16));
+            }
+        } catch (NoSuchAlgorithmException failure) {
+            throw new IllegalStateException(failure);
+        }
+        getPreferences(MODE_PRIVATE).edit().putString("sso_verifier", verifier)
+            .putLong("sso_until", System.currentTimeMillis() + 420000).apply();
+        Intent browser = new Intent(Intent.ACTION_VIEW, Uri.parse(HOME + "sso/android/start?challenge=" + challenge));
+        try {
+            startActivity(browser);
+        } catch (ActivityNotFoundException failure) {
+            board.loadUrl(HOME + "?sso=unavailable");
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (!finishSignIn(intent) && Intent.ACTION_VIEW.equals(intent.getAction())) load();
+    }
+
+    private boolean finishSignIn(Intent intent) {
+        Uri url = intent.getData();
+        if (!Intent.ACTION_VIEW.equals(intent.getAction()) || !isBoardUrl(url) ||
+            !"/sso/android/return".equals(url.getPath())) return false;
+        String ticket = url.getQueryParameter("ticket");
+        android.content.SharedPreferences store = getPreferences(MODE_PRIVATE);
+        String verifier = store.getString("sso_verifier", "");
+        if (ticket == null || !ticket.matches("[A-Za-z0-9_-]{43}") || verifier.isEmpty() ||
+            store.getLong("sso_until", 0) <= System.currentTimeMillis()) return false;
+        exchangingVerifier = verifier;
+        error.setVisibility(View.GONE);
+        board.postUrl(HOME + "sso/android/exchange", ("ticket=" + ticket + "&verifier=" + verifier).getBytes(StandardCharsets.US_ASCII));
+        return true;
     }
 
     private void load() {
