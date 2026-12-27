@@ -1,4 +1,4 @@
-"""Single-process kanban HTTP server backed by SQLite."""
+"""Single-process board HTTP server backed by SQLite."""
 import argparse
 import hashlib
 import hmac

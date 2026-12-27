@@ -294,7 +294,7 @@ function accountSettings() {
   const actions = [button("Изменить логин", () => accountForm(true)),
     button("Сменить пароль", () => accountForm(false))];
   if (ssoAvailable) actions.push(button("Привязать Endls", () => {
-    modal("Привязать Endls", [field("Текущий пароль канбана", passwordInput("password", "current-password"))],
+    modal("Привязать Endls", [field("Текущий пароль приложения", passwordInput("password", "current-password"))],
       data => saveAccount("sso/link", "POST", data, result => { location.assign(result.url); return true; }));
   }));
   modal("Настройки аккаунта", [], null, actions);
