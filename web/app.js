@@ -11,6 +11,7 @@ const androidSSO = navigator.userAgent.includes(" EndlsBoard/2");
 const login = find("#login");
 const statusLine = find("#status");
 const cacheKey = "board:last";
+const returnBoardKey = "board:after-sign-in";
 let session = null;
 let board = null;
 let offline = true;
@@ -22,6 +23,7 @@ let offlineReady = false;
 let drag = null;
 let mobileView = null;
 let ssoAvailable = false;
+let ssoOnly = false;
 
 if (android) {
   document.documentElement.classList.add("android");
@@ -276,6 +278,7 @@ async function logout() {
   try {
     await api("logout", "POST", {});
     signedOut();
+    if (ssoOnly && (!android || androidSSO)) location.assign(find("#sso-login").href);
     notice();
   } catch (error) { report(error); }
 }
@@ -312,6 +315,10 @@ async function adminUsers() {
       if (user.name !== session.name) row.append(button("Настроить", () => editUser(user)));
       list.append(row);
     }
+    if (ssoOnly) {
+      modal("Пользователи", [list]);
+      return;
+    }
     const name = input("name");
     name.required = true;
     name.maxLength = 80;
@@ -328,8 +335,10 @@ function editUser(user) {
   const password = passwordInput("password", "new-password");
   password.required = false;
   const revoke = input("revoke", "1", "checkbox");
-  modal(user.name, [field("Роль", role), field("Состояние", state), field("Новый пароль", password),
-    field("Завершить все сеансы", revoke)], data => {
+  const fields = [field("Роль", role), field("Состояние", state)];
+  if (!ssoOnly) fields.push(field("Новый пароль", password));
+  fields.push(field("Завершить все сеансы", revoke));
+  modal(user.name, fields, data => {
     const changes = { name: user.name, admin: data.admin === "true", active: data.active === "true", revoke: !!data.revoke };
     if (data.password) changes.password = data.password;
     return saveAccount("admin/users", "PUT", changes, async () => { await adminUsers(); return false; });
@@ -832,6 +841,7 @@ find("#new-board").onclick = () => {
 };
 login.onsubmit = async event => {
   event.preventDefault();
+  if (ssoOnly) return;
   const submit = login.querySelector("button");
   submit.disabled = true;
   try {
@@ -854,25 +864,38 @@ try {
 } catch {}
 render();
 if (session) notice("Последняя сохранённая доска. Проверяем подключение…");
-sync(new URLSearchParams(location.search).get("board") || board?.id).catch(error => {
-  if (error.status === 401) {
-    signedOut();
-    notice();
-  } else report(error);
-}).finally(() => {
-  const url = new URL(location.href);
-  const outcome = url.searchParams.get("sso");
-  if (!outcome) return;
-  url.searchParams.delete("sso");
-  history.replaceState(null, "", url);
-  if (outcome !== "android") notice(outcome === "linked" ? "Аккаунт Endls привязан." : "Вход через Endls не завершён. Проверь привязку аккаунта и повтори.");
-});
-if (!android || androidSSO) api("sso").then(result => {
-  ssoAvailable = !android && result.enabled === true;
+const startupUrl = new URL(location.href);
+const ssoOutcome = startupUrl.searchParams.get("sso");
+const ssoConfig = api("sso").then(result => {
+  ssoOnly = result.required === true;
+  ssoAvailable = !android && !ssoOnly && result.enabled === true;
+  login.querySelectorAll("[data-local-login]").forEach(control => { control.hidden = ssoOnly; });
+  login.querySelectorAll("input").forEach(control => { control.disabled = ssoOnly; });
+  find("#account-settings").hidden = ssoOnly;
   const link = find("#sso-login");
   if (androidSSO) link.href = "/sso/android/start";
-  link.hidden = result.enabled !== true;
-}).catch(() => {});
+  link.hidden = result.enabled !== true || (android && !androidSSO);
+  find("#sso-android-update").hidden = !(ssoOnly && android && !androidSSO);
+}).catch(error => { if (!session) report(error); });
+let requestedBoard = startupUrl.searchParams.get("board");
+try { requestedBoard ||= sessionStorage.getItem(returnBoardKey); } catch {}
+sync(requestedBoard || board?.id).then(() => {
+  try { sessionStorage.removeItem(returnBoardKey); } catch {}
+}).catch(async error => {
+  if (error.status !== 401) return report(error);
+  signedOut();
+  notice();
+  await ssoConfig;
+  if (ssoOnly && requestedBoard) {
+    try { sessionStorage.setItem(returnBoardKey, requestedBoard); } catch {}
+  }
+  if (ssoOnly && !android && !ssoOutcome) location.replace("/sso/login");
+}).finally(() => {
+  if (!ssoOutcome) return;
+  startupUrl.searchParams.delete("sso");
+  history.replaceState(null, "", startupUrl);
+  if (ssoOutcome !== "android") notice(ssoOutcome === "linked" ? "Аккаунт Endls привязан." : "Вход через Endls не завершён. Попробуй ещё раз.");
+});
 function retryDraft() {
   if (session && !saving && readDraft() && !draftBlocked) sync().catch(report);
 }

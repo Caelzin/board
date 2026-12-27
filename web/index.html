@@ -37,10 +37,11 @@
       <main>
         <form id="login" hidden>
           <h1>Вход в доски</h1>
-          <label>Логин<input name="name" autocomplete="username" required></label>
-          <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
-          <button class="primary">Войти</button>
-          <a id="sso-login" href="/sso/login" hidden>Войти через Endls</a>
+          <label data-local-login hidden>Логин<input name="name" autocomplete="username" required></label>
+          <label data-local-login hidden>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+          <button class="primary" data-local-login hidden>Войти</button>
+          <a id="sso-login" href="/sso/login" hidden>Войти</a>
+          <p id="sso-android-update" hidden>Для входа через Endls обнови приложение «Доски».</p>
         </form>
         <section id="workspace" hidden></section>
       </main>

@@ -1,4 +1,4 @@
-const SHELL = "board-shell-v8";
+const SHELL = "board-shell-v11";
 const ASSETS = ["/", "/app.js", "/style.css"];
 
 self.addEventListener("install", event => {
@@ -15,5 +15,9 @@ self.addEventListener("fetch", event => {
   if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin || !ASSETS.includes(url.pathname)) return;
-  event.respondWith(caches.open(SHELL).then(cache => cache.match(url.pathname).then(cached => cached || fetch(event.request))));
+  event.respondWith(fetch(event.request).catch(async error => {
+    const cached = await (await caches.open(SHELL)).match(url.pathname);
+    if (cached) return cached;
+    throw error;
+  }));
 });

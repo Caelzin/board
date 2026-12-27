@@ -1,0 +1,36 @@
+:root {
+  color-scheme: light;
+  font: 16px system-ui, sans-serif;
+  color: #193028;
+  background: #f6f7f4;
+}
+[hidden] { display: none !important; }
+body { margin: 0; padding: 1rem; }
+main {
+  box-sizing: border-box;
+  width: min(100%, 28rem);
+  margin: clamp(1rem, 10vh, 6rem) auto 0;
+  padding: clamp(1.25rem, 6vw, 2rem);
+  background: white;
+  border: 1px solid #d5ded8;
+  border-radius: 1rem;
+}
+h1 { margin: 0; font-size: 1.65rem; }
+p { margin: .4rem 0 1.25rem; color: #52635b; }
+ul { margin: 0 0 1rem; padding: 0; list-style: none; }
+li { display: grid; grid-template-columns: minmax(0, 1fr) 2.75rem; gap: .35rem; margin-bottom: .35rem; }
+button {
+  min-height: 2.75rem;
+  border: 1px solid #d5ded8;
+  border-radius: .55rem;
+  background: white;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+button:hover { background: #edf3ee; }
+button:focus-visible { outline: 2px solid #327052; outline-offset: 2px; }
+li button:first-child { padding: .55rem .8rem; text-align: left; overflow-wrap: anywhere; }
+.last-used { display: block; margin-top: .15rem; color: #52635b; font-size: .82rem; }
+#new-account { width: 100%; background: #295840; color: white; border-color: #295840; }
+#new-account:hover { background: #214934; }

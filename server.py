@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("BOARD_DATA", ROOT / "data"))
@@ -81,6 +81,29 @@ def account_name(name):
 
 def user_exists(db, name):
     return db.execute("SELECT 1 FROM users WHERE lower(name)=lower(?)", (name,)).fetchone()
+
+
+def sso_user(db, identity, login, allow_new):
+    user = db.execute("""
+        SELECT u.name,u.account_id,u.active FROM users u JOIN oidc_accounts o ON o.account_id=u.account_id
+        WHERE o.issuer=? AND o.subject=?
+    """, identity).fetchone()
+    if user:
+        return user if user["active"] else None
+    if not allow_new:
+        return None
+    try:
+        base = account_name(login)
+    except ValueError:
+        base = "endls-" + secrets.token_hex(4)
+    name = base
+    while user_exists(db, name):
+        name = f"{base[:71]}-{secrets.token_hex(4)}"
+    account_id = secrets.token_hex(16)
+    salt, digest = credentials(secrets.token_urlsafe(32))
+    db.execute("INSERT INTO users (name,salt,hash,account_id) VALUES (?,?,?,?)", (name, salt, digest, account_id))
+    db.execute("INSERT INTO oidc_accounts VALUES (?,?,?)", (*identity, account_id))
+    return {"name": name, "account_id": account_id}
 
 
 def insert_user(db, name, password):
@@ -190,6 +213,7 @@ def valid_board(board):
 class Handler(BaseHTTPRequestHandler):
     timeout = 15
     sso = None
+    sso_only = False
 
     def log_request(self, code="-", size="-"):
         path = urlsplit(self.path).path
@@ -208,11 +232,27 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parsed.path in {"/sso/login", "/sso/android/start"}:
                 android = parsed.path == "/sso/android/start"
+                flow, hint = None, None
                 if android:
                     challenge = parse_qs(parsed.query, max_num_fields=4)["challenge"][0]
                     if not re.fullmatch(r"[0-9a-f]{64}", challenge):
                         raise ValueError()
-                location, browser = self.sso.begin(intent="android" if android else "login")
+                if self.sso_only:
+                    query = parse_qs(parsed.query, max_num_fields=4)
+                    flow = query.get("flow", [""])[0]
+                    if not re.fullmatch(r"[a-f0-9]{32}", flow):
+                        headers["Location"] = self.sso_picker(challenge=challenge if android else None)
+                        return self.send_data(303, b"", "text/plain", headers)
+                    hint = query.get("account", [None])[0]
+                    if hint is not None and (len(hint) > 160 or not hint.isprintable()):
+                        raise ValueError()
+                if flow:
+                    location, browser = self.sso.begin(
+                        intent="android" if android else "login",
+                        login_hint=hint, force_login=hint is None, context=(flow, hint, False),
+                    )
+                else:
+                    location, browser = self.sso.begin(intent="android" if android else "login")
                 if android:
                     now = int(time.time())
                     with database() as db:
@@ -222,12 +262,28 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 values = parse_qs(parsed.query, max_num_fields=12)
                 browser = SimpleCookie(self.headers.get("Cookie", ""))["board_sso"].value
-                identity, intent = self.sso.finish(values["state"][0], browser, values["code"][0], include_intent=True)
+                identity, intent, login, context = self.sso.finish(
+                    values["state"][0], browser, values["code"][0], include_intent=True,
+                )
+                if context:
+                    flow, hint, forced = context
+                    if hint and login != hint:
+                        if forced:
+                            return self.send_data(303, b"", "text/plain", headers)
+                        location, retry_browser = self.sso.begin(
+                            intent=intent, login_hint=hint, force_login=True, context=(flow, hint, True),
+                        )
+                        if intent == "android":
+                            with database() as db:
+                                db.execute("UPDATE oidc_android SET attempt=? WHERE attempt=? AND account_id IS NULL",
+                                           (retry_browser, browser))
+                        headers.update(Location=location, **{"Set-Cookie": self.sso.attempt_cookie(retry_browser)})
+                        return self.send_data(303, b"", "text/plain", headers)
                 now = int(time.time())
                 with database() as db:
                     db.execute("BEGIN IMMEDIATE")
                     link = db.execute("DELETE FROM oidc_links WHERE browser=? RETURNING *", (browser,)).fetchone()
-                    if intent == "link" and link:
+                    if intent == "link" and link and not self.sso_only:
                         local = db.execute("""
                             SELECT u.account_id FROM users u JOIN sessions s ON s.name=u.name
                             WHERE u.account_id=? AND u.active=1 AND s.token=? AND s.expires>?
@@ -238,29 +294,40 @@ class Handler(BaseHTTPRequestHandler):
                             if bound and bound[0] == local[0]:
                                 headers["Location"] = "/?sso=linked"
                     elif intent in {"login", "android"} and not link:
-                        user = db.execute("""
-                            SELECT u.name,u.account_id FROM users u JOIN oidc_accounts o ON o.account_id=u.account_id
-                            WHERE o.issuer=? AND o.subject=? AND u.active=1
-                        """, identity).fetchone()
+                        attempt = None
                         if intent == "android":
                             attempt = db.execute("DELETE FROM oidc_android WHERE attempt=? AND account_id IS NULL RETURNING *", (browser,)).fetchone()
-                            if user and attempt and attempt["expires"] > now:
+                        if intent == "login" or (attempt and attempt["expires"] > now):
+                            user = sso_user(db, identity, login, self.sso_only)
+                            if user and attempt:
                                 ticket = secrets.token_urlsafe(32)
                                 db.execute("INSERT INTO oidc_android VALUES (?,?,?,?)", (
                                     ticket, attempt["challenge"], user["account_id"], now + 120
                                 ))
                                 headers["Location"] = "/sso/android/return?ticket=" + ticket
-                        elif user:
-                            session = secrets.token_urlsafe(32)
-                            db.execute("DELETE FROM sessions WHERE expires<? OR token=?", (now, self.token()))
-                            db.execute("INSERT INTO sessions VALUES (?,?,?)", (
-                                hashlib.sha256(session.encode()).hexdigest(), user["name"], now + SESSION_AGE
-                            ))
-                            headers["Location"] = "/"
-                            headers["Set-Cookie"] = f"board_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_AGE}" + secure
+                                if context:
+                                    headers["Location"] = self.sso_picker(flow, login, attempt["challenge"], ticket)
+                            elif user:
+                                session = "sso." + secrets.token_urlsafe(32)
+                                db.execute("DELETE FROM sessions WHERE expires<? OR token=?", (now, self.token()))
+                                db.execute("INSERT INTO sessions VALUES (?,?,?)", (
+                                    hashlib.sha256(session.encode()).hexdigest(), user["name"], now + SESSION_AGE
+                                ))
+                                headers["Location"] = self.sso_picker(flow, login) if context else "/"
+                                headers["Set-Cookie"] = f"board_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_AGE}" + secure
         except (*OIDC_ERRORS, sqlite3.Error):
             headers = failure
         return self.send_data(303, b"", "text/plain", headers)
+
+    def sso_picker(self, flow=None, login=None, challenge=None, ticket=None):
+        issuer = urlsplit(self.sso.issuer)
+        app = {"app": "board"}
+        result = {"flow": flow, "account": login or ""} if flow else {}
+        if challenge:
+            app["android"] = challenge
+        if ticket:
+            result["ticket"] = ticket
+        return urlunsplit((issuer.scheme, issuer.netloc, "/sign-in/", urlencode(app), urlencode(result)))
 
     def sso_android_exchange(self):
         headers = {"Location": "/?sso=unavailable", "Referrer-Policy": "no-referrer"}
@@ -281,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
                 """, (ticket, challenge, now)).fetchone()
                 user = attempt and db.execute("SELECT name FROM users WHERE account_id=? AND active=1", (attempt[0],)).fetchone()
                 if user:
-                    session = secrets.token_urlsafe(32)
+                    session = "sso." + secrets.token_urlsafe(32)
                     db.execute("DELETE FROM sessions WHERE expires<? OR token=?", (now, self.token()))
                     db.execute("INSERT INTO sessions VALUES (?,?,?)", (
                         hashlib.sha256(session.encode()).hexdigest(), user[0], now + SESSION_AGE
@@ -358,9 +425,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError()
         return result
 
-    def token(self):
+    def token(self, *, require_sso=False):
         cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        return hashlib.sha256(cookie["board_session"].value.encode()).hexdigest() if "board_session" in cookie else ""
+        value = cookie["board_session"].value if "board_session" in cookie else ""
+        if not value or (require_sso and not value.startswith("sso.")):
+            return ""
+        return hashlib.sha256(value.encode()).hexdigest()
 
     def do_GET(self):
         parsed = urlsplit(self.path)
@@ -400,6 +470,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self.read_body() if self.command != "GET" else {}
             if self.sso and path == "/api/sso/link" and self.command == "POST":
+                if self.sso_only:
+                    return self.reply(403, {"error": "Войди через Endls"})
                 return self.reply(*self.sso_link(body))
             with database() as db:
                 if self.command != "GET":
@@ -417,10 +489,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health" and method == "GET":
             return 200, {"ok": True}
         if path == "/api/sso" and method == "GET":
-            return 200, {"enabled": self.sso is not None}
+            return 200, {"enabled": self.sso is not None, "required": self.sso_only}
         secure = "; Secure" if self.headers.get("Origin") == f"https://{PUBLIC_HOST}" else ""
         cookie = "board_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}" + secure
         if path == "/api/login" and method == "POST":
+            if self.sso_only:
+                return 403, {"error": "Войди через Endls"}
             name, password = body.get("name"), body.get("password")
             if not isinstance(name, str) or not isinstance(password, str) or len(password) > 256:
                 raise ValueError()
@@ -444,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/logout" and method == "POST":
             db.execute("DELETE FROM sessions WHERE token=?", (self.token(),))
             return 200, {}, {"Set-Cookie": cookie.format("", 0)}
-        token = self.token()
+        token = self.token(require_sso=self.sso_only)
         session = db.execute("""
             SELECT u.* FROM sessions s JOIN users u ON u.name=s.name
             WHERE s.token=? AND s.expires>? AND u.active=1
@@ -453,6 +527,10 @@ class Handler(BaseHTTPRequestHandler):
             return 401, {"error": "Войди в аккаунт"}
         name = session["name"]
         if path == "/api/account" or path.startswith("/api/admin/"):
+            if self.sso_only and (
+                path == "/api/account" or method == "POST" or "password" in body
+            ):
+                return 403, {"error": "Настройки входа управляются в Endls"}
             return account_route(db, path, method, body, session, token)
         if path == "/api/boards" and method == "GET":
             rows = db.execute("""
@@ -523,6 +601,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--add-user")
     parser.add_argument("--password-stdin", action="store_true")
+    parser.add_argument("--sso-only", action="store_true")
     options = parser.parse_args()
     initialize()
     if options.add_user:
@@ -532,6 +611,9 @@ if __name__ == "__main__":
         save_user(options.add_user, password)
     else:
         configured = [os.getenv("BOARD_OIDC_" + key) for key in ("ISSUER", "CLIENT_ID", "CLIENT_SECRET", "CALLBACK")]
+        if options.sso_only and not all(configured):
+            parser.error("--sso-only requires OIDC configuration")
+        Handler.sso_only = options.sso_only
         if any(configured):
             if not all(configured):
                 parser.error("Set all four BOARD_OIDC variables")
