@@ -339,6 +339,76 @@ function closeNavigation() {
   if (drawer.open) drawer.close();
 }
 
+async function tokenSettings() {
+  const rights = { read: "Чтение", write: "Изменение", delete: "Удаление" };
+  const list = element("div", "", "done-list");
+  const error = element("div", "", "form-error");
+  error.setAttribute("role", "alert");
+  const docs = element("a", "OpenAPI");
+  docs.href = "/openapi.json";
+  docs.target = "_blank";
+  docs.rel = "noopener";
+  function failure(e) {
+    error.textContent = e.status ? e.message : "Нет связи. Попробуй ещё раз.";
+  }
+  function create() {
+    const label = input("label");
+    label.required = true;
+    label.maxLength = 80;
+    const days = input("days", "30", "number");
+    Object.assign(days, { min: 1, max: 365, required: true });
+    const scopes = element("div", "", "row");
+    for (const [key, title] of Object.entries(rights)) {
+      const box = input(key, "yes", "checkbox");
+      box.checked = key === "read";
+      scopes.append(field(title, box));
+    }
+    error.textContent = "";
+    modal("Новый API-токен", [field("Название", label), field("Срок в днях", days), scopes,
+      element("small", "Действует на всех доступных тебе досках в пределах твоих прав."), error], async data => {
+      const selected = Object.keys(rights).filter(key => data[key]);
+      if (!selected.length) { error.textContent = "Выбери права"; return; }
+      try {
+        const result = await api("tokens", "POST", { label: data.label, days: Number(data.days), scopes: selected });
+        if (!dialog.open || !dialog.contains(label)) return;
+        const secret = input("token", result.token);
+        secret.readOnly = true;
+        secret.autocomplete = "off";
+        const copy = button("Скопировать", async () => {
+          try { await navigator.clipboard.writeText(secret.value); copy.textContent = "Скопировано"; }
+          catch { secret.select(); }
+        });
+        modal("API-токен", [field("Сохрани токен. Повторно он не появится.", secret)], null,
+          [copy, button("Готово", tokenSettings)]);
+        dialog.addEventListener("close", () => { secret.value = ""; }, { once: true });
+      } catch (e) { failure(e); }
+    }, [button("Назад", tokenSettings)], true);
+  }
+  modal("API-токены", [list, error], null, [button("Создать", create, "primary"), docs]);
+  try {
+    const tokens = await api("tokens");
+    if (!tokens.length) list.append(element("small", "Нет токенов"));
+    for (const token of tokens) {
+      const row = element("div", "", "token-row");
+      const info = element("div");
+      const expires = new Date(token.expires * 1000);
+      const used = token.used ? new Date(token.used * 1000).toLocaleString("ru") : "никогда";
+      info.append(element("strong", token.label), element("small", token.scopes.map(s => rights[s]).join(", ")),
+        element("small", (expires <= new Date() ? "Истёк " : "До ") + expires.toLocaleString("ru")),
+        element("small", "Последний запрос — " + used));
+      const revoke = button("Отозвать", async () => {
+        if (!confirm("Отозвать токен «" + token.label + "»?")) return;
+        try {
+          await api("tokens/" + token.id, "DELETE");
+          if (dialog.open && dialog.contains(row)) await tokenSettings();
+        } catch (e) { failure(e); }
+      }, "danger");
+      row.append(info, revoke);
+      list.append(row);
+    }
+  } catch (e) { failure(e); list.append(button("Повторить", tokenSettings)); }
+}
+
 function accountSettings() {
   const actions = [button("Изменить логин", () => accountForm(true)),
     button("Сменить пароль", () => accountForm(false))];
@@ -1132,6 +1202,7 @@ function renderNavigation() {
   find("#profile-initial").textContent = Array.from(profileName)[0]?.toUpperCase() || "";
   profile.setAttribute("aria-label", "Профиль: " + session.name);
   find("#account-settings").disabled = offline;
+  find("#api-tokens").disabled = offline;
   find("#administration").hidden = !session.admin;
   find("#administration").disabled = offline;
 }
@@ -1682,6 +1753,7 @@ window.closeBoardOverlay = () => {
   return false;
 };
 find("#account-settings").onclick = () => { closeNavigation(); accountSettings(); };
+find("#api-tokens").onclick = () => { closeNavigation(); tokenSettings(); };
 find("#administration").onclick = () => { closeNavigation(); adminUsers(); };
 find("#logout").onclick = () => { closeNavigation(); logout(); };
 find("#new-board").onclick = () => {

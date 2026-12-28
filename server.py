@@ -1,5 +1,6 @@
 """Single-process board HTTP server backed by SQLite."""
 import argparse
+import agent_api
 import hashlib
 import hmac
 import json
@@ -44,6 +45,10 @@ def initialize():
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, salt TEXT, hash TEXT);
             CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, name TEXT, expires INTEGER);
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id TEXT PRIMARY KEY, account TEXT NOT NULL, digest TEXT UNIQUE NOT NULL,
+                label TEXT NOT NULL, scopes TEXT NOT NULL, expires INTEGER NOT NULL, used INTEGER
+            );
             CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, owner TEXT, revision INTEGER, content TEXT);
             CREATE TABLE IF NOT EXISTS members (board TEXT, name TEXT, role TEXT, PRIMARY KEY(board,name));
             CREATE TABLE IF NOT EXISTS board_invites (digest TEXT PRIMARY KEY, board TEXT NOT NULL);
@@ -567,6 +572,7 @@ class Handler(BaseHTTPRequestHandler):
             "/sortable.min.js": ("sortable.min.js", "text/javascript"),
             "/sortable.LICENSE.txt": ("sortable.LICENSE.txt", "text/plain"),
             "/sw.js": ("sw.js", "text/javascript"),
+            "/openapi.json": ("openapi.json", "application/json"),
             "/.well-known/assetlinks.json": ("assetlinks.json", "application/json"),
         }
         if self.command == "GET" and path in static:
@@ -574,14 +580,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(200, (ROOT / "web" / name).read_bytes(), mime + "; charset=utf-8")
         self.api()
 
-    do_POST = do_PUT = do_DELETE = do_GET
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_GET
 
     def api(self):
         url = urlsplit(self.path)
         path = url.path
         if not path.startswith("/api/"):
             return self.reply(404, {"error": "Страница не найдена"})
-        if self.command != "GET":
+        personal = path.startswith("/api/v1/")
+        if self.command == "PATCH" and not personal:
+            return self.reply(405, {"error": "Метод не поддерживается"})
+        if self.command != "GET" and not personal:
             origin = self.headers.get("Origin")
             host = self.headers.get("Host", "")
             if origin not in {f"https://{PUBLIC_HOST}", f"http://{host}"} or (
@@ -589,13 +598,14 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 return self.reply(403, {"error": "Запрос с другого сайта"})
         try:
-            body = self.read_body() if self.command != "GET" else {}
+            empty_delete = self.command == "DELETE" and (personal or path.startswith("/api/tokens/"))
+            body = self.read_body() if self.command != "GET" and not empty_delete else {}
             if self.sso and path == "/api/sso/link" and self.command == "POST":
                 if self.sso_only:
                     return self.reply(403, {"error": "Войди через Endls"})
                 return self.reply(*self.sso_link(body))
             with database() as db:
-                if self.command != "GET":
+                if self.command != "GET" or personal:
                     db.execute("BEGIN IMMEDIATE")
                 elif path == "/api/boards":
                     db.execute("BEGIN")
@@ -614,6 +624,9 @@ class Handler(BaseHTTPRequestHandler):
         now = int(time.time())
         if path == "/api/health" and method == "GET":
             return 200, {"ok": True}
+        if path.startswith("/api/v1/"):
+            return agent_api.route(db, self.headers.get("Authorization", ""), method, path, query,
+                                   body, now, valid_board, board_snapshot)
         if path == "/api/sso" and method == "GET":
             return 200, {"enabled": self.sso is not None, "required": self.sso_only}
         secure = "; Secure" if self.headers.get("Origin") == f"https://{PUBLIC_HOST}" else ""
@@ -652,6 +665,8 @@ class Handler(BaseHTTPRequestHandler):
         if not session:
             return 401, {"error": "Войди в аккаунт"}
         name = session["name"]
+        if path == "/api/tokens" or path.startswith("/api/tokens/"):
+            return agent_api.tokens(db, session["account_id"], path, method, body, now)
         if path == "/api/invites/join" and method == "POST":
             secret = body.get("token")
             if not isinstance(secret, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", secret):

@@ -180,6 +180,9 @@ button.add-action:not(:disabled):hover { background: #e9ede8; border-color: tran
 dialog { width: min(calc(100vw - 1.5rem), 36rem); max-height: 88dvh; border: 1px solid var(--line); border-radius: 12px; padding: 1.1rem; }
 dialog::backdrop { background: #1d273b80; }
 dialog form, .done-list { display: grid; gap: .65rem; }
+.token-row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.token-row > div { display: grid; overflow-wrap: anywhere; min-width: 0; }
+.token-row small { color: #536078; }
 .dialog-header { display: flex; justify-content: space-between; align-items: flex-start; gap: .5rem; }
 .card-dialog { position: relative; }
 .card-dialog > .dialog-close { position: absolute; inset: 0 0 auto auto; }

@@ -1,0 +1,106 @@
+import hashlib
+import http.client
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import server
+
+
+class PersonalAPI(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(server, "DATA", Path(directory)))
+        self.enterContext(patch.object(server.Handler, "sso_only", True))
+        server.initialize()
+        server.save_user("owner", "test-password")
+        with server.database() as db:
+            db.execute("INSERT INTO sessions VALUES (?,?,?)",
+                       (hashlib.sha256(b"sso.test").hexdigest(), "owner", time.time() + 60))
+        httpd = self.enterContext(server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler))
+        self.port = httpd.server_port
+        worker = threading.Thread(target=httpd.serve_forever)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(httpd.shutdown)
+        self.board = self.call("POST", "/api/boards", {"title": "Work"}, 201)["id"]
+        self.token = self.issue(["read", "write", "delete"])
+
+    def issue(self, scopes):
+        return self.call("POST", "/api/tokens", {"label": "bot", "days": 1, "scopes": scopes}, 201)["token"]
+
+    def call(self, method, path, body=None, status=200, session=None):
+        headers = {"Content-Type": "application/json"}
+        if session is None:
+            session = not path.startswith("/api/v1/")
+        if session:
+            headers.update(Cookie="board_session=sso.test", Origin=f"http://127.0.0.1:{self.port}")
+        else:
+            headers["Authorization"] = "Bearer " + self.token
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+        try:
+            conn.request(method, path, json.dumps(body) if body is not None else None, headers)
+            response = conn.getresponse()
+            result = json.loads(response.read())
+            self.assertEqual(response.status, status, path)
+            return result
+        finally:
+            conn.close()
+
+    def test_crud(self):
+        base = "/api/v1/cards"
+        board = "/api/v1/boards/" + self.board
+        self.assertEqual(self.call("GET", "/api/v1/boards")[0]["id"], self.board)
+        body = {"board": self.board, "column": "todo", "title": "Task", "due": "2027-01-02", "assignees": ["owner"]}
+        self.call("POST", base, dict(body, due="2027-02-29"), 400)
+        self.call("POST", base, dict(body, assignees=["stranger"]), 400)
+        card = self.call("POST", base, body, 201)
+        url = base + "/" + card["id"] + "?board=" + self.board
+        self.assertEqual(self.call("GET", base + "?assignee=owner&done=false&dueTo=2027-01-02"), [card])
+        self.assertEqual(self.call("GET", base + "?dueFrom=2027-01-03"), [])
+        self.call("DELETE", url, status=409)
+        self.call("PATCH", url, {"column": "bad"}, 400)
+        full = self.token
+        self.token = self.issue(["write"])
+        self.call("GET", base, status=403)
+        self.assertEqual(self.call("PATCH", url, {"title": "Changed"}), {"id": card["id"], "board": self.board})
+        self.call("DELETE", url, status=403)
+        self.token = full
+        self.assertTrue(self.call("PATCH", url, {"column": "__completed__"})["done"])
+        self.call("DELETE", url)
+        self.assertEqual(self.call("GET", board)["revision"], 5)
+        self.assertEqual(self.call("GET", base), [])
+
+    def test_access(self):
+        base = "/api/v1/boards"
+        self.call("GET", base, status=401, session=True)
+        self.call("GET", "/api/tokens", status=401, session=False)
+        self.call("POST", "/api/tokens", {"days": 0, "label": "x", "scopes": ["read"]}, 400)
+        self.token = self.issue(["read"])
+        self.call("POST", "/api/v1/cards", {}, 403)
+        self.call("GET", base)
+        tokens = self.call("GET", "/api/tokens")
+        self.assertTrue(tokens[0]["used"])
+        self.assertNotIn(self.token, json.dumps(tokens))
+        self.call("DELETE", "/api/tokens/" + tokens[0]["id"])
+        self.call("GET", base, status=401)
+        self.token = self.issue(["write", "read"])
+        with server.database() as db:
+            db.execute("UPDATE boards SET owner='other'")
+            db.execute("INSERT INTO members VALUES (?, 'owner','viewer')", (self.board,))
+        body = {"board": self.board, "column": "todo", "title": "test"}
+        self.call("POST", "/api/v1/cards", body, 403)
+        with server.database() as db:
+            db.execute("UPDATE members SET role='editor'")
+        self.call("POST", "/api/v1/cards", body, 201)
+        with server.database() as db:
+            db.execute("UPDATE members SET role='former'")
+        self.assertEqual(self.call("GET", base), [])
+        self.call("GET", base + "/" + self.board, status=404)
+        with server.database() as db:
+            db.execute("UPDATE api_tokens SET expires=0")
+        self.call("GET", base, status=401)
