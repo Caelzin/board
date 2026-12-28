@@ -759,6 +759,100 @@ function priorityPicker(card, editable, setPriority) {
   return section;
 }
 
+function cardComments(board, card, editable) {
+  const section = element("section", "", "card-comments");
+  const list = element("div");
+  const message = element("div", "", "form-error");
+  message.setAttribute("role", "alert");
+  const url = "comments?" + new URLSearchParams({ board, card });
+  const draft = editable ? composer() : null;
+  const date = seconds => new Date(seconds * 1000).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" });
+  let busy = false;
+
+  async function update(method = "GET", id, input) {
+    if (busy) return;
+    busy = true;
+    list.inert = true;
+    if (draft) draft.querySelector("button").disabled = true;
+    message.replaceChildren();
+    if (input) input.readOnly = true;
+    let loading = method === "GET";
+    try {
+      if (!loading) {
+        await api(url + (id ? "&id=" + id : ""), method, input ? { text: input.value } : null);
+        if (input) input.value = "";
+        loading = true;
+      }
+      const comments = await api(url);
+      list.replaceChildren(...comments.map(renderComment));
+    } catch (e) {
+      message.textContent = e.status ? e.message : "Нет связи с сервером.";
+      if (loading) message.append(button("Повторить", () => update(), "add-action"));
+    } finally {
+      if (input) input.readOnly = false;
+      if (draft) draft.querySelector("button").disabled = !!list.querySelector("textarea");
+      list.inert = busy = false;
+    }
+  }
+
+  function composer(comment, cancel) {
+    const box = element("div", "", "comment-compose");
+    const text = element("textarea");
+    Object.assign(text, { rows: 2, maxLength: 20000, value: comment?.text || "", placeholder: "Комментарий" });
+    text.setAttribute("aria-label", comment ? "Редактировать текст" : "Комментарий");
+    const send = button(comment ? "Сохранить" : "Отправить", () => {
+      if (text.value.trim()) update(comment ? "PATCH" : "POST", comment?.id, text);
+    }, "primary");
+    send.title = "Ctrl+Enter";
+    text.onkeydown = event => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        send.click();
+      }
+    };
+    const actions = element("div", "", "row");
+    if (cancel) actions.append(button("Отмена", cancel));
+    actions.append(send);
+    box.append(text, actions);
+    return box;
+  }
+
+  function renderComment(comment) {
+    const row = element("article");
+    const header = element("div", "", "comment-header");
+    const meta = element("div");
+    const edited = comment.edited ? " · изменён " + date(comment.edited) : "";
+    meta.append(element("strong", comment.author), element("small", date(comment.created) + edited));
+    header.append(meta);
+    function action(label, path, click) {
+      const control = button("", click, "icon-button");
+      control.title = label;
+      control.setAttribute("aria-label", label);
+      control.append(lineIcon(path));
+      header.append(control);
+    }
+    if (editable && comment.canEdit) action("Редактировать комментарий", "M4 16L16 4l4 4L8 20H4z M14 6l4 4", () => {
+      for (const control of section.querySelectorAll("button")) control.disabled = true;
+      const editor = composer(comment, () => {
+        row.replaceWith(renderComment(comment));
+        for (const control of section.querySelectorAll("button")) control.disabled = false;
+      });
+      row.replaceChildren(editor);
+      editor.querySelector("textarea").focus();
+    });
+    if (editable && comment.canDelete) action("Удалить комментарий", "M6 6l12 12M18 6L6 18", () => {
+      if (confirm("Удалить комментарий?")) update("DELETE", comment.id);
+    });
+    row.append(header, element("div", comment.text, "comment-text"));
+    return row;
+  }
+
+  section.append(element("h3", "Комментарии"), list, message);
+  if (draft) section.append(draft);
+  update();
+  return section;
+}
+
 function openCard(card, highlightedTask = null) {
   const editable = canEdit();
   const boardId = board.id;
@@ -929,7 +1023,8 @@ function openCard(card, highlightedTask = null) {
     const people = cardAssignees(current);
     current.assignees = add ? [...new Set([...people, name])] : people.filter(person => person !== name);
   }, true));
-  const fields = [titleField, field("Описание", description), metadata, assignees, element("h3", "Подзадачи"), list];
+  const fields = [titleField, field("Описание", description), cardComments(boardId, card.id, editable),
+    metadata, assignees, element("h3", "Подзадачи"), list];
   if (editable) fields.push(button("＋ Подзадача", () => {
     if (tasks.length >= 200) return;
     tasks.push({ id: crypto.randomUUID(), title: "", done: false });

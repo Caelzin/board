@@ -185,6 +185,14 @@ dialog form, .done-list { display: grid; gap: .65rem; }
 .token-row small { color: #536078; }
 .dialog-header { display: flex; justify-content: space-between; align-items: flex-start; gap: .5rem; }
 .card-dialog { position: relative; }
+.card-comments { min-width: 0; overflow-wrap: anywhere; }
+.card-comments article { border-top: 1px solid var(--line); padding: .55rem 0; }
+.comment-header { display: flex; align-items: center; gap: .25rem; }
+.comment-header > div { flex: 1; min-width: 0; }
+.comment-header small { display: block; color: #536078; }
+.comment-text { white-space: pre-wrap; margin-top: .3rem; }
+.comment-compose { display: grid; gap: .35rem; margin-top: .35rem; }
+.comment-compose .row { justify-content: flex-end; }
 .card-dialog > .dialog-close { position: absolute; inset: 0 0 auto auto; }
 .card-dialog > .card-title-field { padding-inline-end: 3rem; }
 .settings-section { display: grid; gap: .5rem; border-top: 1px solid var(--line); padding: .7rem 0; }

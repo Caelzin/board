@@ -50,6 +50,11 @@ def initialize():
                 label TEXT NOT NULL, scopes TEXT NOT NULL, expires INTEGER NOT NULL, used INTEGER
             );
             CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, owner TEXT, revision INTEGER, content TEXT);
+            CREATE TABLE IF NOT EXISTS comments (
+                id TEXT PRIMARY KEY, board TEXT NOT NULL, card TEXT NOT NULL, account TEXT NOT NULL,
+                text TEXT NOT NULL, created INTEGER NOT NULL, edited INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS comments_card ON comments(board,card);
             CREATE TABLE IF NOT EXISTS members (board TEXT, name TEXT, role TEXT, PRIMARY KEY(board,name));
             CREATE TABLE IF NOT EXISTS board_invites (digest TEXT PRIMARY KEY, board TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS oidc_accounts (
@@ -588,7 +593,7 @@ class Handler(BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             return self.reply(404, {"error": "Страница не найдена"})
         personal = path.startswith("/api/v1/")
-        if self.command == "PATCH" and not personal:
+        if self.command == "PATCH" and not personal and path != "/api/comments":
             return self.reply(405, {"error": "Метод не поддерживается"})
         if self.command != "GET" and not personal:
             origin = self.headers.get("Origin")
@@ -598,7 +603,7 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 return self.reply(403, {"error": "Запрос с другого сайта"})
         try:
-            empty_delete = self.command == "DELETE" and (personal or path.startswith("/api/tokens/"))
+            empty_delete = self.command == "DELETE" and (personal or path == "/api/comments" or path.startswith("/api/tokens/"))
             body = self.read_body() if self.command != "GET" and not empty_delete else {}
             if self.sso and path == "/api/sso/link" and self.command == "POST":
                 if self.sso_only:
@@ -607,7 +612,7 @@ class Handler(BaseHTTPRequestHandler):
             with database() as db:
                 if self.command != "GET" or personal:
                     db.execute("BEGIN IMMEDIATE")
-                elif path == "/api/boards":
+                elif path in ("/api/boards", "/api/comments"):
                     db.execute("BEGIN")
                 result = self.route(db, path, body, parse_qs(url.query, keep_blank_values=True))
             self.reply(*result)
@@ -665,6 +670,8 @@ class Handler(BaseHTTPRequestHandler):
         if not session:
             return 401, {"error": "Войди в аккаунт"}
         name = session["name"]
+        if path == "/api/comments":
+            return agent_api.comments(db, session["account_id"], name, method, query, body, now)
         if path == "/api/tokens" or path.startswith("/api/tokens/"):
             return agent_api.tokens(db, session["account_id"], path, method, body, now)
         if path == "/api/invites/join" and method == "POST":
@@ -764,6 +771,7 @@ class Handler(BaseHTTPRequestHandler):
                 return 403, {"error": "Удалить доску может только владелец"}
             db.execute("DELETE FROM members WHERE board=?", (ident,))
             db.execute("DELETE FROM board_invites WHERE board=?", (ident,))
+            db.execute("DELETE FROM comments WHERE board=?", (ident,))
             db.execute("DELETE FROM boards WHERE id=?", (ident,))
             return 200, {}
         if method == "PUT":
@@ -811,6 +819,8 @@ class Handler(BaseHTTPRequestHandler):
             content.pop("legacyRevision", None)
             content.pop("legacyCompletedId", None)
             revision = row["revision"] + 1
+            db.executemany("DELETE FROM comments WHERE board=? AND card=?",
+                           [(ident, key) for key in previous.keys() - retained])
             db.execute("UPDATE boards SET content=?,revision=? WHERE id=?", (json.dumps(content), revision, ident))
             return 200, {"revision": revision}
         if method == "POST" and role == "owner":

@@ -39,10 +39,64 @@ def day(value):
     return date.fromisoformat(value).isoformat()
 
 
+def comments(db, account, name, method, query, body, now, scopes=("read", "write", "delete")):
+    if method not in ("GET", "POST", "PATCH", "DELETE"):
+        return 405, {"error": "Метод не поддерживается"}
+    keys = {"board", "card", "id"} if method in ("PATCH", "DELETE") else {"board", "card"}
+    if query.keys() != keys or any(len(v) != 1 or not v[0] for v in query.values()):
+        raise ValueError()
+    board, card = query["board"][0], query["card"][0]
+    row = db.execute("""
+        SELECT b.content, CASE WHEN b.owner=? THEN 'owner' ELSE m.role END AS role
+        FROM boards b LEFT JOIN members m ON m.board=b.id AND m.name=?
+        WHERE b.id=? AND (b.owner=? OR m.role IN ('editor','viewer'))
+    """, (name, name, board, name)).fetchone()
+    if not row or not any(c["id"] == card for c in json.loads(row["content"])["cards"]):
+        return 404, {"error": "Карточка недоступна"}
+    editable = row["role"] != "viewer"
+    if method == "GET":
+        rows = db.execute("""
+            SELECT c.id,c.text,c.created,c.edited,c.account,COALESCE(NULLIF(u.display_name,''),u.name) AS author
+            FROM comments c JOIN users u ON u.account_id=c.account
+            WHERE c.board=? AND c.card=? ORDER BY c.rowid
+        """, (board, card))
+        result = []
+        for item in rows:
+            data = dict(item)
+            own = data.pop("account") == account
+            data.update(canEdit=editable and own and "write" in scopes,
+                        canDelete=editable and "delete" in scopes and (own or row["role"] == "owner"))
+            result.append(data)
+        return 200, result
+    if not editable:
+        return 403, {"error": "Доска доступна только для чтения"}
+    if method in ("POST", "PATCH"):
+        text = body.get("text")
+        if body.keys() != {"text"} or not isinstance(text, str) or not text.strip() or len(text) > 20000:
+            return 400, {"error": "Введи комментарий до 20 000 символов"}
+    if method == "POST":
+        ident = uuid4().hex
+        db.execute("INSERT INTO comments (id,board,card,account,text,created) VALUES (?,?,?,?,?,?)",
+                   (ident, board, card, account, text, now))
+        return 201, {"id": ident}
+    ident = query["id"][0]
+    item = db.execute("SELECT account,text FROM comments WHERE board=? AND card=? AND id=?",
+                      (board, card, ident)).fetchone()
+    if not item:
+        return 404, {"error": "Комментарий не найден"}
+    if item["account"] != account and not (method == "DELETE" and row["role"] == "owner"):
+        return 403, {"error": "Недостаточно прав"}
+    if method == "DELETE":
+        db.execute("DELETE FROM comments WHERE id=?", (ident,))
+    elif text != item["text"]:
+        db.execute("UPDATE comments SET text=?,edited=? WHERE id=?", (text, now, ident))
+    return 200, {"ok": True}
+
+
 def route(db, auth, method, path, query, body, now, valid_board, board_snapshot):
     match = re.fullmatch(r"Bearer (board_[A-Za-z0-9_-]{43})", auth, re.I)
     token = match and db.execute("""
-        SELECT t.id,t.scopes,u.name FROM api_tokens t JOIN users u ON u.account_id=t.account
+        SELECT t.id,t.scopes,t.account,u.name FROM api_tokens t JOIN users u ON u.account_id=t.account
         WHERE t.digest=? AND t.expires>? AND u.active=1
     """, (digest(match[1]), now)).fetchone()
     if not token:
@@ -52,6 +106,8 @@ def route(db, auth, method, path, query, body, now, valid_board, board_snapshot)
         return 403, {"error": "Недостаточно прав токена"}
     db.execute("UPDATE api_tokens SET used=? WHERE id=?", (now, token["id"]))
     name = token["name"]
+    if path == "/api/v1/comments":
+        return comments(db, token["account"], name, method, query, body, now, token["scopes"].split())
     match = re.fullmatch(r"/api/v1/(boards|cards)(?:/([^/]+))?", path)
     missing = 404, {"error": "Не найдено"}
     if not match:
@@ -135,6 +191,7 @@ def route(db, auth, method, path, query, body, now, valid_board, board_snapshot)
         raise ValueError()
     db.execute("UPDATE boards SET content=?,revision=revision+1 WHERE id=?", (encoded, board))
     if method == "DELETE":
+        db.execute("DELETE FROM comments WHERE board=? AND card=?", (board, ident))
         return 200, {"ok": True}
     result = dict(card, board=board) if "read" in token["scopes"].split() else {"id": card["id"], "board": board}
     return (201 if method == "POST" else 200), result

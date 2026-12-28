@@ -75,6 +75,55 @@ class PersonalAPI(unittest.TestCase):
         self.assertEqual(self.call("GET", board)["revision"], 5)
         self.assertEqual(self.call("GET", base), [])
 
+    def test_comments(self):
+        body = {"board": self.board, "column": "todo", "title": "Task"}
+        card = self.call("POST", "/api/v1/cards", body, 201)["id"]
+        url = f"/api/v1/comments?board={self.board}&card={card}"
+        web = url.replace("/v1/", "/")
+        self.call("POST", url, {"text": " "}, 400)
+        self.call("POST", url, {"text": "hi", "author": "other"}, 400)
+        self.call("POST", web, {"text": "First"}, 201)
+        ident = self.call("POST", url, {"text": "A\n B"}, 201)["id"]
+        first, second = self.call("GET", web)
+        self.assertEqual((first["text"], second["text"], second["author"]), ("First", "A\n B", "owner"))
+        self.assertIsNone(second["edited"])
+        self.assertTrue(second["created"])
+        item = url + "&id=" + ident
+        self.call("PATCH", web + "&id=" + ident, {"text": "Updated"})
+        updated = self.call("GET", url)[1]
+        self.assertEqual(updated["text"], "Updated")
+        self.assertTrue(updated["edited"])
+        self.token = self.issue(["read"])
+        readonly = self.call("GET", url)[1]
+        self.assertFalse(readonly["canEdit"] or readonly["canDelete"])
+        self.call("POST", url, {"text": "x"}, 403)
+        self.call("DELETE", item, status=403)
+        self.token = self.issue(["read", "write", "delete"])
+        with server.database() as db:
+            db.execute("UPDATE boards SET owner='other'")
+            db.execute("INSERT INTO members VALUES (?, 'owner','viewer')", (self.board,))
+        self.assertFalse(self.call("GET", web)[1]["canEdit"])
+        self.call("POST", web, {"text": "no"}, 403)
+        self.call("DELETE", item, status=403)
+        with server.database() as db:
+            db.execute("UPDATE members SET role='editor'")
+            db.execute("UPDATE comments SET account='different' WHERE id=?", (ident,))
+        self.call("PATCH", item, {"text": "no"}, 403)
+        self.call("DELETE", item, status=403)
+        with server.database() as db:
+            db.execute("UPDATE members SET role='former'")
+        self.call("GET", web, status=404)
+        with server.database() as db:
+            db.execute("UPDATE boards SET owner='owner'")
+        self.call("PATCH", item, {"text": "no"}, 403)
+        self.call("DELETE", item)
+        self.call("DELETE", item, status=404)
+        target = f"/api/v1/cards/{card}?board={self.board}"
+        self.call("PATCH", target, {"column": "__completed__"})
+        self.call("DELETE", target)
+        with server.database() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM comments").fetchone()[0], 0)
+
     def test_access(self):
         base = "/api/v1/boards"
         self.call("GET", base, status=401, session=True)
