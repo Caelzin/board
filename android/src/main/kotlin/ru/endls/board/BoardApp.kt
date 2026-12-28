@@ -334,7 +334,7 @@ private fun CompactPlus(label: String, enabled: Boolean, action: () -> Unit) {
 }
 
 @Composable
-internal fun Inbox(data: JSONObject, busy: Boolean, close: () -> Unit, read: (JSONObject) -> Unit,
+private fun Inbox(data: JSONObject, busy: Boolean, close: () -> Unit, read: (JSONObject) -> Unit,
                   open: (JSONObject) -> Unit, readAll: () -> Unit, more: () -> Unit) {
     val rows = data.items("items")
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
@@ -357,7 +357,7 @@ internal fun Inbox(data: JSONObject, busy: Boolean, close: () -> Unit, read: (JS
 }
 
 @Composable
-private fun InboxRow(item: JSONObject, busy: Boolean, read: () -> Unit, open: () -> Unit) {
+internal fun InboxRow(item: JSONObject, busy: Boolean, read: () -> Unit, open: () -> Unit) {
     val seen = item.optBoolean("seen")
     val canRead = !seen && !busy
     val cap = with(LocalDensity.current) { 96.dp.toPx() }
