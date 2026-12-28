@@ -8,6 +8,7 @@ const profile = find("#account");
 const profileMenu = find("#profile-menu");
 const android = / EndlsBoard\/[12]\b/.test(navigator.userAgent);
 const androidSSO = navigator.userAgent.includes(" EndlsBoard/2");
+const columnTabs = android && !navigator.userAgent.includes(" BoardTable/1");
 const login = find("#login");
 const statusLine = find("#status");
 const cacheKey = "board:last";
@@ -1698,7 +1699,7 @@ function boardCell(column, lane, entries) {
 
 function laneRow(columns, lane, cards, showHeading) {
   const row = element("div", "", "board-lane");
-  row.style.gridTemplateColumns = android ? "minmax(0, 1fr)" : columnTracks(columns);
+  row.style.gridTemplateColumns = columnTabs ? "minmax(0, 1fr)" : columnTracks(columns);
   row.dataset.orderId = lane.id;
   if (showHeading) row.append(laneSeparator(lane));
   for (const column of columns) row.append(boardCell(column, lane, cards));
@@ -1793,7 +1794,7 @@ function groupMenuButton(key, group) {
       if (from < 0 || to < 0 || to >= next[key].length) return false;
       [next[key][from], next[key][to]] = [next[key][to], next[key][from]];
     })) return;
-    const selector = android && key === "columns"
+    const selector = columnTabs && key === "columns"
       ? ".mobile-strip > .board-group-menu-button"
       : (key === "lanes" ? ".board-lane" : ".column-heading") +
         '[data-order-id="' + CSS.escape(group.id) + '"] .board-group-menu-button';
@@ -1956,7 +1957,7 @@ function toggleCompleted(column) {
   const key = board.id + "/" + column.id;
   if (columnCollapsed(column)) {
     expandedColumns.push(key);
-    if (android) mobileView = { board: board.id, column: column.id };
+    if (columnTabs) mobileView = { board: board.id, column: column.id };
   } else expandedColumns = expandedColumns.filter(item => item !== key);
   render();
   cache();
@@ -2055,11 +2056,11 @@ function render() {
   const previous = workspace.querySelector(".scroller");
   const previousLeft = previous?.scrollLeft || 0;
   const previousTop = previous?.scrollTop || 0;
-  const content = android ? renderAndroid(columns, lanes, cards) : renderTable(columns, lanes, cards);
+  const content = columnTabs ? renderAndroid(columns, lanes, cards) : renderTable(columns, lanes, cards);
   if (descriptionText) content.prepend(descriptionText);
   workspace.replaceChildren(toolbar, content);
   showBadge();
-  if (previous && !android) content.scrollTo(previousLeft, previousTop);
+  if (previous && !columnTabs) content.scrollTo(previousLeft, previousTop);
   if (creationDraft) {
     if (!creationDraft.control.isConnected) creationDraft = null;
     else if (draftFocused) {
@@ -2106,6 +2107,10 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape" && closeProfileMenu()) event.preventDefault();
 });
 window.closeBoardOverlay = () => {
+  const menu = find(".column-menu");
+  if (menu) { menu.remove(); return true; }
+  const mentions = find(".mention-results");
+  if (mentions) { mentions.remove(); return true; }
   if (inbox.open) { inbox.close(); return true; }
   if (dialog.open) { dialog.close(); return true; }
   if (closeProfileMenu()) return true;

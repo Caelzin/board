@@ -52,7 +52,7 @@ public final class BoardActivity extends Activity {
         board = new WebView(this);
         board.getSettings().setJavaScriptEnabled(true);
         board.getSettings().setDomStorageEnabled(true);
-        board.getSettings().setUserAgentString(board.getSettings().getUserAgentString() + " EndlsBoard/2");
+        board.getSettings().setUserAgentString(board.getSettings().getUserAgentString() + " EndlsBoard/2 BoardTable/1");
         board.getSettings().setAllowFileAccess(false);
         board.getSettings().setAllowContentAccess(false);
         CookieManager.getInstance().setAcceptThirdPartyCookies(board, false);
@@ -78,7 +78,7 @@ public final class BoardActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
-                if (isBoardUrl(url)) {
+                if (isBoardUrl(url) && !"/openapi.json".equals(url.getPath())) {
                     if (request.isForMainFrame() && "/sso/android/start".equals(url.getPath())) {
                         beginSignIn();
                         return true;
@@ -86,8 +86,12 @@ public final class BoardActivity extends Activity {
                     return false;
                 }
                 if (request.isForMainFrame() && ("https".equals(url.getScheme()) || "http".equals(url.getScheme()))) {
-                    Intent browse = new Intent(Intent.ACTION_VIEW, url);
-                    if (browse.resolveActivity(getPackageManager()) != null) startActivity(browse);
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, url));
+                    } catch (ActivityNotFoundException failure) {
+                        android.widget.Toast.makeText(BoardActivity.this, "Нет браузера для открытия ссылки",
+                            android.widget.Toast.LENGTH_SHORT).show();
+                    }
                 }
                 return true;
             }
@@ -118,7 +122,7 @@ public final class BoardActivity extends Activity {
                 });
             }
         });
-        if (!finishSignIn(getIntent()) && (state == null || board.restoreState(state) == null)) load();
+        if ((state == null || board.restoreState(state) == null) && !finishSignIn(getIntent())) load();
     }
 
     private boolean isBoardUrl(Uri url) {
@@ -152,7 +156,9 @@ public final class BoardActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (!finishSignIn(intent) && Intent.ACTION_VIEW.equals(intent.getAction())) load();
+        if (!finishSignIn(intent) && Intent.ACTION_VIEW.equals(intent.getAction())) {
+            board.loadUrl(HOME + "?sso=unavailable");
+        }
     }
 
     private boolean finishSignIn(Intent intent) {
