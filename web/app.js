@@ -793,6 +793,21 @@ function showBadge() {
   bell.title = count ? "Непрочитанных — " + count : "Уведомления";
 }
 
+let inboxReads = Promise.resolve();
+function markNotificationsRead(selection) {
+  const account = session.accountId;
+  const pending = inboxReads.then(async () => {
+    if (session?.accountId !== account) return;
+    const summary = await api("notifications", "POST", selection);
+    if (session?.accountId !== account) return;
+    session.inbox = summary;
+    showBadge();
+    if (!summary.unread) inbox.querySelector(".inbox-header .add-action")?.remove();
+  });
+  inboxReads = pending.catch(() => {});
+  return pending;
+}
+
 function bellButton() {
   const bell = button("", () => {
     const rect = bell.getBoundingClientRect();
@@ -832,10 +847,8 @@ async function loadInbox(before) {
       if (result.unread) header.append(button("Прочитать все", async event => {
         event.currentTarget.disabled = true;
         try {
-          const summary = await api("notifications", "POST", { through: result.items[0].id });
+          await markNotificationsRead({ through: result.items[0].id });
           if (!header.isConnected || !inbox.open) return;
-          session.inbox = summary;
-          showBadge();
           loadInbox();
         } catch { if (header.isConnected && inbox.open) inboxFailure(); }
       }, "add-action"));
@@ -850,7 +863,7 @@ async function loadInbox(before) {
       const time = new Date(item.created * 1000).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" });
       row.append(element("small", item.actor + " · " + eventLabels[item.kind]),
         element("strong", item.cardTitle), element("small", item.boardTitle + " · " + time));
-      list.append(row);
+      list.append(android && !item.seen ? swipeNotification(row, item) : row);
     }
     if (result.more) list.append(button("Показать ещё", () => loadInbox(result.items.at(-1).id), "inbox-more"));
   } catch { if (version === inboxVersion) inboxFailure(); }
@@ -859,6 +872,68 @@ async function loadInbox(before) {
     inbox.replaceChildren(element("div", "Не удалось обновить уведомления", "inbox-empty"),
       button("Повторить", () => loadInbox()), close);
   }
+}
+
+function swipeNotification(row, item) {
+  const shell = element("div", "", "inbox-swipe");
+  const action = element("span", "✓", "inbox-swipe-action");
+  action.setAttribute("aria-hidden", "true");
+  shell.append(action, row);
+
+  const error = element("small");
+  error.setAttribute("role", "status");
+  let start, distance = 0, dragging = false, suppressClick = false, saving = false;
+  const threshold = () => Math.min(96, row.offsetWidth * .32);
+  row.onpointerdown = event => {
+    if (!event.isPrimary || event.button !== 0 || event.pointerType !== "touch") return;
+    suppressClick = false;
+    if (item.seen || saving) return;
+    start = { id: event.pointerId, x: event.clientX, y: event.clientY };
+  };
+  row.onpointermove = event => {
+    if (start?.id !== event.pointerId) return;
+    const dx = start.x - event.clientX;
+    const dy = Math.abs(start.y - event.clientY);
+    if (!dragging) {
+      if (Math.max(Math.abs(dx), dy) < 10) return;
+      if (dx <= dy) { start = null; return; }
+      dragging = suppressClick = true;
+      row.setPointerCapture(event.pointerId);
+      shell.classList.add("dragging");
+    }
+    distance = Math.min(row.offsetWidth * .65, Math.max(0, dx));
+    shell.classList.toggle("armed", distance >= threshold());
+    row.style.transform = "translateX(" + -distance + "px)";
+  };
+  async function finish(event) {
+    if (start?.id !== event.pointerId) return;
+    const commit = dragging && event.type === "pointerup" && distance >= threshold();
+    start = null;
+    distance = 0;
+    dragging = false;
+    shell.classList.remove("dragging", "armed");
+    row.style.transform = "";
+    if (!commit) return;
+
+    saving = true;
+    error.remove();
+    try {
+      await markNotificationsRead({ id: item.id });
+      item.seen = true;
+      row.classList.remove("unread");
+    } catch {
+      error.textContent = "Не удалось отметить прочитанным. Смахните ещё раз.";
+      row.append(error);
+    } finally { saving = false; }
+  }
+  row.onpointerup = row.onpointercancel = row.onlostpointercapture = finish;
+  row.addEventListener("click", event => {
+    if (event.detail && suppressClick) {
+      event.stopImmediatePropagation();
+      suppressClick = false;
+    }
+  }, true);
+  return shell;
 }
 
 async function openNotification(item) {
@@ -870,11 +945,7 @@ async function openNotification(item) {
     if (!card) { notice("Карточка больше недоступна."); return; }
     history.replaceState(null, "", "/?board=" + encodeURIComponent(item.board));
     openCard(card);
-    if (!item.seen) {
-      const current = session.accountId;
-      const summary = await api("notifications", "POST", { id: item.id });
-      if (current === session?.accountId) { session.inbox = summary; showBadge(); }
-    }
+    if (!item.seen) await markNotificationsRead({ id: item.id });
   } catch (e) { notice(e.message || "Не удалось открыть уведомление"); }
 }
 

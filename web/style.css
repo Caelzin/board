@@ -227,6 +227,15 @@ dialog .mention-field textarea { position: relative; display: block; background:
 .inbox-item.unread { position: relative; background: #f0f7ef; }
 .inbox-item.unread::before { content: ""; position: absolute; left: .55rem; top: 1.1rem; width: .44rem; height: .44rem; border-radius: 50%; background: var(--accent); }
 .inbox-item:hover { background: var(--sidebar); }
+.inbox-swipe { position: relative; overflow: hidden; background: #527b63; touch-action: pan-y pinch-zoom; }
+.inbox-swipe-action { position: absolute; inset: 0 0 0 auto; display: grid; place-items: center; width: 3rem; color: white; font-size: 1.35rem; pointer-events: none; }
+.inbox-swipe.armed { background: var(--accent); }
+.inbox-swipe .inbox-item { position: relative; transition: transform 160ms ease-out; }
+.inbox-swipe .inbox-item:focus-visible { outline-offset: -3px; }
+.inbox-swipe.dragging .inbox-item { transition: none; user-select: none; }
+@media (prefers-reduced-motion: reduce) {
+  .inbox-swipe .inbox-item { transition: none; }
+}
 .inbox-more { width: 100%; border: 0; }
 @media (min-width: 860px) {
   dialog:has(> .card-dialog) { width: min(94vw, 57rem); }
@@ -282,6 +291,10 @@ summary { cursor: pointer; }
 .android .toolbar { position: sticky; top: 0; z-index: 3; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: .35rem; margin: 0; padding: .4rem .7rem; background: #fff; border-bottom: 1px solid var(--line); }
 .android .toolbar h1 { width: 100%; margin: 0; font-size: 1.2rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .android .icon-button { min-width: 2.75rem; min-height: 2.75rem; }
+.android .column-tools .icon-button { min-width: 1.65rem; min-height: 1.65rem; }
+.android .lane-caption .board-group-menu-button { min-width: 1.5rem; min-height: 1.3rem; }
+.android .column-add { min-width: 1.65rem; min-height: 1.65rem; padding: 0 .2rem; border: 0; color: var(--accent); }
+.android .column-add:not(:disabled):hover { background: transparent; color: var(--accent); }
 .android .empty-board { margin: 1rem; color: var(--muted); }
 .burger span { display: block; width: 1.15rem; height: 2px; margin: auto; border-radius: 1px; background: currentColor; box-shadow: 0 -.31rem currentColor, 0 .31rem currentColor; }
 #drawer { inset: 0 auto 0 0; margin: 0; padding: 0; width: min(19rem, 86vw); max-width: none; height: 100dvh; max-height: none; border: 0; border-radius: 0; }
