@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 import secrets
+import notifications
 from datetime import date
 from urllib.parse import unquote
 from uuid import uuid4
@@ -51,7 +52,8 @@ def comments(db, account, name, method, query, body, now, scopes=("read", "write
         FROM boards b LEFT JOIN members m ON m.board=b.id AND m.name=?
         WHERE b.id=? AND (b.owner=? OR m.role IN ('editor','viewer'))
     """, (name, name, board, name)).fetchone()
-    if not row or not any(c["id"] == card for c in json.loads(row["content"])["cards"]):
+    task = row and next((c for c in json.loads(row["content"])["cards"] if c["id"] == card), None)
+    if not task:
         return 404, {"error": "Карточка недоступна"}
     editable = row["role"] != "viewer"
     if method == "GET":
@@ -78,6 +80,7 @@ def comments(db, account, name, method, query, body, now, scopes=("read", "write
         ident = uuid4().hex
         db.execute("INSERT INTO comments (id,board,card,account,text,created) VALUES (?,?,?,?,?,?)",
                    (ident, board, card, account, text, now))
+        notifications.emit(db, board, task, account, now, comment=text)
         return 201, {"id": ident}
     ident = query["id"][0]
     item = db.execute("SELECT account,text FROM comments WHERE board=? AND card=? AND id=?",
@@ -90,6 +93,7 @@ def comments(db, account, name, method, query, body, now, scopes=("read", "write
         db.execute("DELETE FROM comments WHERE id=?", (ident,))
     elif text != item["text"]:
         db.execute("UPDATE comments SET text=?,edited=? WHERE id=?", (text, now, ident))
+        notifications.emit(db, board, task, account, now, comment=text, old_comment=item["text"])
     return 200, {"ok": True}
 
 
@@ -106,6 +110,10 @@ def route(db, auth, method, path, query, body, now, valid_board, board_snapshot)
         return 403, {"error": "Недостаточно прав токена"}
     db.execute("UPDATE api_tokens SET used=? WHERE id=?", (now, token["id"]))
     name = token["name"]
+    if path == "/api/v1/notifications":
+        return notifications.inbox(db, token["account"], method, query, body)
+    if path == "/api/v1/watch":
+        return notifications.watch(db, token["account"], name, method, query, body)
     if path == "/api/v1/comments":
         return comments(db, token["account"], name, method, query, body, now, token["scopes"].split())
     match = re.fullmatch(r"/api/v1/(boards|cards)(?:/([^/]+))?", path)
@@ -181,9 +189,9 @@ def route(db, auth, method, path, query, body, now, valid_board, board_snapshot)
             raise ValueError()
         if "due" in body and body["due"] != "":
             day(body["due"])
-        previous = card["assignees"]
+        previous = card.copy()
         card.update(body)
-        if not valid_board(content) or set(card["assignees"]) - set(snapshot["assignees"]) - set(previous):
+        if not valid_board(content) or set(card["assignees"]) - set(snapshot["assignees"]) - set(previous["assignees"]):
             raise ValueError()
         card["done"] = any(c.get("completed") and c["id"] == card["column"] for c in content["columns"])
     encoded = json.dumps(content, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -192,6 +200,8 @@ def route(db, auth, method, path, query, body, now, valid_board, board_snapshot)
     db.execute("UPDATE boards SET content=?,revision=revision+1 WHERE id=?", (encoded, board))
     if method == "DELETE":
         db.execute("DELETE FROM comments WHERE board=? AND card=?", (board, ident))
+        notifications.remove_card(db, board, ident)
         return 200, {"ok": True}
+    notifications.emit(db, board, card, token["account"], now, previous=previous if method == "PATCH" else None)
     result = dict(card, board=board) if "read" in token["scopes"].split() else {"id": card["id"], "board": board}
     return (201 if method == "POST" else 200), result

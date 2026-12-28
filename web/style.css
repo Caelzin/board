@@ -194,7 +194,43 @@ dialog form, .done-list { display: grid; gap: .65rem; }
 .comment-compose { display: grid; gap: .35rem; margin-top: .35rem; }
 .comment-compose .row { justify-content: flex-end; }
 .card-dialog > .dialog-close { position: absolute; inset: 0 0 auto auto; }
-.card-dialog > .card-title-field { padding-inline-end: 3rem; }
+.card-dialog > .card-title-field { padding-inline-end: 6rem; }
+.card-dialog > .watch-card { position: absolute; inset: 0 2.85rem auto auto; }
+.watch-card[aria-pressed=true] { color: var(--accent); background: var(--sidebar); }
+.mention-results { display: grid; max-height: 10rem; overflow: auto; border: 1px solid var(--line); border-radius: .45rem; }
+.mention-results button { text-align: left; border: none; overflow-wrap: anywhere; }
+.mention-results .selected { color: var(--accent); background: var(--sidebar); }
+.notification-bell { position: relative; }
+.notification-bell span { position: absolute; top: -.25rem; right: -.25rem; min-width: 1.15rem; padding: 0 .22rem; border-radius: 1rem; color: white; background: #b33342; font: bold .72rem/1.15rem system-ui; }
+.notification-panel[open] { position: fixed; inset: var(--top) var(--right) auto auto; margin: 0; padding: 0; display: flex; flex-direction: column; width: min(25rem, 96vw); max-height: min(32rem, calc(100dvh - var(--top) - 1rem)); box-shadow: 0 8px 32px #172a2126; }
+.notification-panel::backdrop { background: transparent; }
+.notification-panel.full-screen[open] { inset: 0; width: 100%; max-width: none; height: 100dvh; max-height: none; border: 0; border-radius: 0; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+.inbox-header { display: flex; gap: .35rem; padding: .55rem .65rem .55rem 1rem; align-items: center; border-bottom: 1px solid var(--line); }
+.inbox-header strong { margin-right: auto; }
+.inbox-header .add-action { font-size: .85rem; padding: .35rem; }
+.inbox-list { overflow: auto; overscroll-behavior: contain; }
+.inbox-empty { padding: 1.2rem; color: var(--muted); text-align: center; }
+.inbox-item { display: grid; gap: .18rem; width: 100%; padding: .7rem 1rem .7rem 1.45rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; text-align: left; overflow-wrap: anywhere; }
+.inbox-item small { color: var(--muted); }
+.inbox-item.unread { position: relative; background: #f0f7ef; }
+.inbox-item.unread::before { content: ""; position: absolute; left: .55rem; top: 1.1rem; width: .44rem; height: .44rem; border-radius: 50%; background: var(--accent); }
+.inbox-item:hover { background: var(--sidebar); }
+.inbox-more { width: 100%; border: 0; }
+@media (min-width: 860px) {
+  dialog:has(> .card-dialog) { width: min(94vw, 57rem); }
+  .card-dialog { padding-inline-end: 37%; }
+  .card-dialog > .dialog-close { right: 37%; }
+  .card-dialog > .watch-card { right: calc(37% + 2.85rem); }
+  .card-dialog > .card-comments {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: 35%;
+    padding-inline-start: 1rem;
+    border-inline-start: 1px solid var(--line);
+    overflow-y: auto;
+  }
+  .card-comments > h3 { margin-bottom: .65rem; }
+}
 .settings-section { display: grid; gap: .5rem; border-top: 1px solid var(--line); padding: .7rem 0; }
 .settings-section > button { justify-self: start; }
 .settings-members { display: grid; gap: .35rem; padding: 0; margin: 0; list-style: none; }
@@ -231,7 +267,7 @@ summary { cursor: pointer; }
 .android { background: var(--canvas); }
 .android main { padding: 0; }
 .android #login { padding: 0 1.25rem; }
-.android .toolbar { position: sticky; top: 0; z-index: 3; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .35rem; margin: 0; padding: .4rem .7rem; background: #fff; border-bottom: 1px solid var(--line); }
+.android .toolbar { position: sticky; top: 0; z-index: 3; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: .35rem; margin: 0; padding: .4rem .7rem; background: #fff; border-bottom: 1px solid var(--line); }
 .android .toolbar h1 { width: 100%; margin: 0; font-size: 1.2rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .android .icon-button { min-width: 2.75rem; min-height: 2.75rem; }
 .android .empty-board { margin: 1rem; color: var(--muted); }

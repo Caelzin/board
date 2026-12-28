@@ -3,7 +3,7 @@
   "info": {
     "title": "Доски Endls",
     "version": "1.0.0",
-    "description": "Профиль → API-токены. Передавайте Authorization: Bearer <токен>. GET требует read, POST и PATCH — write, DELETE — delete. Для записи нужна роль владельца или редактора. Сроки включают обе границы. При заданной границе карточки без срока исключаются. Пример для уведомлений — GET /api/v1/cards?done=false&dueTo=2026-12-31. Списки при изменении заменяются целиком."
+    "description": "Профиль → API-токены. Передавайте Authorization: Bearer <токен>. GET требует read, POST и PATCH — write, DELETE — delete. Для изменения карточек и комментариев нужна роль владельца или редактора. Сроки включают обе границы. При заданной границе карточки без срока исключаются. Пример для уведомлений — GET /api/v1/cards?done=false&dueTo=2026-12-31. Списки при изменении заменяются целиком."
   },
   "servers": [
     {
@@ -987,6 +987,332 @@
                   "required": [
                     "ok"
                   ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка запроса или доступа",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/watch": {
+      "get": {
+        "operationId": "getWatch",
+        "summary": "Проверить подписку на карточку",
+        "parameters": [
+          {
+            "name": "board",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "watching": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "watching"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка запроса или доступа",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "setWatch",
+        "summary": "Включить или отключить личное наблюдение. Доступно также с ролью viewer.",
+        "parameters": [
+          {
+            "name": "board",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "watching": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "watching"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "watching": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "watching"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка запроса или доступа",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/notifications": {
+      "get": {
+        "operationId": "listNotifications",
+        "summary": "Уведомления со всех досок, по 50 от новых к старым. Для следующей страницы передайте последний id в before.",
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "unread": {
+                      "type": "integer",
+                      "format": "int64"
+                    },
+                    "latest": {
+                      "type": "integer",
+                      "format": "int64",
+                      "nullable": true,
+                      "description": "ID последнего непрочитанного уведомления"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer",
+                            "format": "int64"
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "assigned",
+                              "descriptionMention",
+                              "commentMention",
+                              "comment",
+                              "status",
+                              "description"
+                            ]
+                          },
+                          "actor": {
+                            "type": "string"
+                          },
+                          "created": {
+                            "type": "integer",
+                            "format": "int64",
+                            "description": "Секунды Unix"
+                          },
+                          "board": {
+                            "type": "string"
+                          },
+                          "card": {
+                            "type": "string"
+                          },
+                          "boardTitle": {
+                            "type": "string"
+                          },
+                          "cardTitle": {
+                            "type": "string"
+                          },
+                          "seen": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "kind",
+                          "actor",
+                          "created",
+                          "board",
+                          "card",
+                          "boardTitle",
+                          "cardTitle",
+                          "seen"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "unread",
+                    "latest",
+                    "items",
+                    "more"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка запроса или доступа",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "readNotifications",
+        "summary": "Прочитать одно (id) или все по указанный ID включительно (through)",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer",
+                        "format": "int64"
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "through": {
+                        "type": "integer",
+                        "format": "int64"
+                      }
+                    },
+                    "required": [
+                      "through"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "unread": {
+                      "type": "integer",
+                      "format": "int64"
+                    },
+                    "latest": {
+                      "type": "integer",
+                      "format": "int64",
+                      "nullable": true,
+                      "description": "ID последнего непрочитанного уведомления"
+                    }
+                  },
+                  "required": [
+                    "unread",
+                    "latest"
+                  ],
+                  "additionalProperties": false
                 }
               }
             }

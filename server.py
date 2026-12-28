@@ -1,6 +1,7 @@
 """Single-process board HTTP server backed by SQLite."""
 import argparse
 import agent_api
+import notifications
 import hashlib
 import hmac
 import json
@@ -68,6 +69,7 @@ def initialize():
                 attempt TEXT PRIMARY KEY, challenge TEXT NOT NULL, account_id TEXT, expires INTEGER NOT NULL
             );
         """)
+        db.executescript(notifications.SCHEMA)
         db.execute("BEGIN IMMEDIATE")
         columns = {column["name"] for column in db.execute("PRAGMA table_info(users)")}
         if "display_name" not in columns:
@@ -612,7 +614,7 @@ class Handler(BaseHTTPRequestHandler):
             with database() as db:
                 if self.command != "GET" or personal:
                     db.execute("BEGIN IMMEDIATE")
-                elif path in ("/api/boards", "/api/comments"):
+                elif path in ("/api/boards", "/api/comments", "/api/notifications", "/api/watch"):
                     db.execute("BEGIN")
                 result = self.route(db, path, body, parse_qs(url.query, keep_blank_values=True))
             self.reply(*result)
@@ -670,6 +672,10 @@ class Handler(BaseHTTPRequestHandler):
         if not session:
             return 401, {"error": "Войди в аккаунт"}
         name = session["name"]
+        if path == "/api/notifications":
+            return notifications.inbox(db, session["account_id"], method, query, body)
+        if path == "/api/watch":
+            return notifications.watch(db, session["account_id"], name, method, query, body)
         if path == "/api/comments":
             return agent_api.comments(db, session["account_id"], name, method, query, body, now)
         if path == "/api/tokens" or path.startswith("/api/tokens/"):
@@ -708,6 +714,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": row["id"], "title": json.loads(row["content"])["title"], "role": row["role"]} for row in rows
             ]}
             if "active" in query:
+                result["inbox"] = notifications.summary(db, session["account_id"])
                 selected = next((row for row in rows if row["id"] == query["active"][0]), rows[0] if rows else None)
                 result["board"] = board_snapshot(db, selected) if selected else None
             return 200, result
@@ -819,6 +826,12 @@ class Handler(BaseHTTPRequestHandler):
             content.pop("legacyRevision", None)
             content.pop("legacyCompletedId", None)
             revision = row["revision"] + 1
+            for card in content["cards"]:
+                old = previous.get(card["id"])
+                if old != card:
+                    notifications.emit(db, ident, card, session["account_id"], now, previous=old)
+            for key in previous.keys() - retained:
+                notifications.remove_card(db, ident, key)
             db.executemany("DELETE FROM comments WHERE board=? AND card=?",
                            [(ident, key) for key in previous.keys() - retained])
             db.execute("UPDATE boards SET content=?,revision=? WHERE id=?", (json.dumps(content), revision, ident))

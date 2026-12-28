@@ -105,6 +105,7 @@ function readDraft(account = session) {
 }
 
 function signedOut() {
+  if (inbox.open) inbox.close();
   session = null;
   board = null;
   mobileView = null;
@@ -159,6 +160,11 @@ async function refreshBoard(id) {
       }
     }
   }
+  if (inbox.open && session?.accountId !== current.accountId) inbox.close();
+  const inboxChanged = current.inbox?.latest !== session?.inbox?.latest ||
+    current.inbox?.unread !== session?.inbox?.unread ||
+    (inbox.open && JSON.stringify(current.boards) !== JSON.stringify(session?.boards));
+  if (session) session.inbox = current.inbox;
   const changed = !offlineReady || wasOffline || draftBlocked !== wasBlocked ||
     JSON.stringify(current) !== JSON.stringify(session) ||
     snapshot?.id !== board?.id || snapshot?.role !== board?.role ||
@@ -172,6 +178,10 @@ async function refreshBoard(id) {
   offlineReady = true;
   if (changed || pending) cache();
   if (changed) render();
+  if (inboxChanged) {
+    showBadge();
+    if (inbox.open) loadInbox();
+  }
   if (draftBlocked) notice(draftConflict === pending?.changeId
     ? "Доску изменили на другом устройстве. Локальный черновик сохранён."
     : "Доступ к черновику изменился. Черновик остался на этом устройстве.");
@@ -759,6 +769,188 @@ function priorityPicker(card, editable, setPriority) {
   return section;
 }
 
+const inbox = element("dialog", "", "notification-panel");
+inbox.setAttribute("aria-label", "Уведомления");
+document.body.append(inbox);
+let inboxVersion = 0;
+const eventLabels = {
+  assigned: "Назначение исполнителем",
+  descriptionMention: "Упоминание в описании",
+  commentMention: "Упоминание в комментарии",
+  comment: "Новый комментарий",
+  status: "Изменение статуса",
+  description: "Изменение описания"
+};
+
+function showBadge() {
+  const bell = find(".notification-bell");
+  if (!bell) return;
+  const count = session?.inbox?.unread || 0;
+  const badge = bell.querySelector("span");
+  badge.hidden = !count;
+  badge.textContent = count > 99 ? "99+" : String(count);
+  bell.title = count ? "Непрочитанных — " + count : "Уведомления";
+}
+
+function bellButton() {
+  const bell = button("", () => {
+    const rect = bell.getBoundingClientRect();
+    inbox.classList.toggle("full-screen", useDrawer());
+    inbox.style.setProperty("--top", Math.max(8, rect.bottom + 5) + "px");
+    inbox.style.setProperty("--right", Math.max(8, innerWidth - rect.right) + "px");
+    inbox.replaceChildren(element("div", "Загрузка…", "inbox-empty"));
+    inbox.showModal();
+    loadInbox();
+  }, "icon-button notification-bell");
+  bell.setAttribute("aria-label", "Уведомления");
+  bell.append(lineIcon("M5 10a7 7 0 0 1 14 0v4l2 3H3l2-3z M9 20q3 3 6 0 M12 2v1"), element("span"));
+  return bell;
+}
+
+inbox.onclose = () => { inboxVersion++; inbox.replaceChildren(); };
+inbox.onclick = event => {
+  if (event.target !== inbox) return;
+  const rect = inbox.getBoundingClientRect();
+  if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) inbox.close();
+};
+
+async function loadInbox(before) {
+  const version = ++inboxVersion;
+  const close = button("×", () => inbox.close(), "icon-button");
+  close.title = "Закрыть";
+  close.setAttribute("aria-label", close.title);
+  const header = element("div", "", "inbox-header");
+  const list = before ? inbox.querySelector(".inbox-list") : element("div", "", "inbox-list");
+  header.append(element("strong", "Уведомления"));
+  try {
+    const result = await api("notifications" + (before ? "?before=" + before : ""));
+    if (version !== inboxVersion || !inbox.open) return;
+    if (!before) {
+      session.inbox = { unread: result.unread, latest: result.latest };
+      showBadge();
+      if (result.unread) header.append(button("Прочитать все", async event => {
+        event.currentTarget.disabled = true;
+        try {
+          const summary = await api("notifications", "POST", { through: result.items[0].id });
+          if (!header.isConnected || !inbox.open) return;
+          session.inbox = summary;
+          showBadge();
+          loadInbox();
+        } catch { if (header.isConnected && inbox.open) inboxFailure(); }
+      }, "add-action"));
+      header.append(close);
+      inbox.replaceChildren(header, list);
+      if (!result.items.length) list.append(element("div", "Уведомлений пока нет", "inbox-empty"));
+    }
+    list.querySelector(".inbox-more")?.remove();
+    for (const item of result.items) {
+      const row = button("", () => openNotification(item), "inbox-item");
+      row.classList.toggle("unread", !item.seen);
+      const time = new Date(item.created * 1000).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" });
+      row.append(element("small", item.actor + " · " + eventLabels[item.kind]),
+        element("strong", item.cardTitle), element("small", item.boardTitle + " · " + time));
+      list.append(row);
+    }
+    if (result.more) list.append(button("Показать ещё", () => loadInbox(result.items.at(-1).id), "inbox-more"));
+  } catch { if (version === inboxVersion) inboxFailure(); }
+
+  function inboxFailure() {
+    inbox.replaceChildren(element("div", "Не удалось обновить уведомления", "inbox-empty"),
+      button("Повторить", () => loadInbox()), close);
+  }
+}
+
+async function openNotification(item) {
+  inbox.close();
+  try {
+    while (syncing) await syncing;
+    await sync(item.board);
+    const card = board?.id === item.board && board.content.cards.find(c => c.id === item.card);
+    if (!card) { notice("Карточка больше недоступна."); return; }
+    history.replaceState(null, "", "/?board=" + encodeURIComponent(item.board));
+    openCard(card);
+    if (!item.seen) {
+      const current = session.accountId;
+      const summary = await api("notifications", "POST", { id: item.id });
+      if (current === session?.accountId) { session.inbox = summary; showBadge(); }
+    }
+  } catch (e) { notice(e.message || "Не удалось открыть уведомление"); }
+}
+
+function watchButton(boardId, cardId) {
+  const url = "watch?" + new URLSearchParams({ board: boardId, card: cardId });
+  let active;
+  const control = button("", () => update(active === undefined ? null : !active), "icon-button watch-card");
+  async function update(next) {
+    control.disabled = true;
+    try {
+      const result = next === null ? await api(url) : await api(url, "POST", { watching: next });
+      active = result.watching;
+      control.title = active ? "Перестать наблюдать" : "Наблюдать за карточкой";
+      control.setAttribute("aria-pressed", String(active));
+    } catch {
+      active = undefined;
+      control.title = "Повторить загрузку подписки";
+      control.removeAttribute("aria-pressed");
+    }
+    control.setAttribute("aria-label", control.title);
+    control.replaceChildren(lineIcon(active === undefined ? "M12 5v9 M12 18v1" :
+      "M2 12Q12 -3 22 12Q12 27 2 12Z M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0" + (active ? "" : " M3 3l18 18")));
+    control.disabled = false;
+  }
+  update(null);
+  return control;
+}
+
+function mentionPicker(text) {
+  const results = element("div", "", "mention-results");
+  const members = board.assignees || [];
+  const labels = board.displayNames || {};
+  let selected = 0;
+  function hide() { results.remove(); }
+  text.addEventListener("input", () => {
+    const cursor = text.selectionStart;
+    const match = text.value.slice(0, cursor).match(/(?:^|[^\p{L}\p{N}_.@-])@([\p{L}\p{N}_.@-]*)$/u);
+    hide();
+    if (!match) return;
+    const query = match[1].toLowerCase();
+    const options = members.filter(name => (name + " " + (labels[name] || "")).toLowerCase().includes(query));
+    if (!options.length) return;
+    selected = 0;
+    results.replaceChildren(...options.map(name => {
+      const label = labels[name] && labels[name] !== name ? labels[name] + "  @" + name : "@" + name;
+      const option = button(label, () => {
+        text.focus();
+        text.setRangeText("@" + name + " ", cursor - match[1].length - 1, cursor, "end");
+        text.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      option.onmousedown = e => e.preventDefault();
+      return option;
+    }));
+    results.firstChild.classList.add("selected");
+    text.after(results);
+    results.scrollTop = 0;
+  });
+  text.addEventListener("focusout", () => setTimeout(() => {
+    if (!results.contains(document.activeElement)) hide();
+  }, 150));
+  text.addEventListener("keydown", event => {
+    if (!results.isConnected || event.isComposing || event.ctrlKey || event.metaKey) return;
+    if (event.key === "Escape") { event.preventDefault(); hide(); return; }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      results.children[selected].click();
+    } else if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+      event.preventDefault();
+      const options = results.children;
+      options[selected].classList.remove("selected");
+      selected = (selected + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+      options[selected].classList.add("selected");
+      options[selected].scrollIntoView({ block: "nearest" });
+    }
+  });
+}
+
 function cardComments(board, card, editable) {
   const section = element("section", "", "card-comments");
   const list = element("div");
@@ -814,6 +1006,7 @@ function cardComments(board, card, editable) {
     if (cancel) actions.append(button("Отмена", cancel));
     actions.append(send);
     box.append(text, actions);
+    mentionPicker(text);
     return box;
   }
 
@@ -925,6 +1118,7 @@ function openCard(card, highlightedTask = null) {
     title.onblur = flush;
     description.oninput = () => setField("description", description.value);
     description.onblur = flush;
+    mentionPicker(description);
   } else {
     for (const control of [title, description, due]) control.disabled = true;
   }
@@ -1048,6 +1242,7 @@ function openCard(card, highlightedTask = null) {
     }) && dialog.firstElementChild === form) dialog.close();
   }, "danger")] : [];
   modal(null, fields, null, actions);
+  dialog.firstElementChild.append(watchButton(boardId, card.id));
   if (highlightedTask) requestAnimationFrame(() => {
     const task = Array.from(list.children).find(row => row.dataset.task === highlightedTask);
     if (!task?.isConnected || !dialog.open) return;
@@ -1769,9 +1964,10 @@ function render() {
     const snapshot = board;
     heading.append(button(board.content.title, () => renameBoard(snapshot), "board-title"));
   } else heading.textContent = board?.content.title || "Доски";
-  toolbar.append(heading);
+  toolbar.append(heading, bellButton());
   if (!board) {
     workspace.replaceChildren(toolbar, element("p", "Создай доску или попроси владельца открыть доступ.", "empty-board"));
+    showBadge();
     return;
   }
   if (!offline || board.role === "owner" || (draftBlocked && readDraft())) {
@@ -1785,6 +1981,7 @@ function render() {
   const descriptionText = description ? element("p", description, "board-description") : null;
   if (!columns.length) {
     workspace.replaceChildren(toolbar);
+    showBadge();
     if (descriptionText) workspace.append(descriptionText);
     if (canEdit()) workspace.append(addColumnButton());
     return;
@@ -1795,6 +1992,7 @@ function render() {
   const content = android ? renderAndroid(columns, lanes, cards) : renderTable(columns, lanes, cards);
   if (descriptionText) content.prepend(descriptionText);
   workspace.replaceChildren(toolbar, content);
+  showBadge();
   if (previous && !android) content.scrollTo(previousLeft, previousTop);
   if (creationDraft) {
     if (!creationDraft.control.isConnected) creationDraft = null;
@@ -1842,6 +2040,7 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape" && closeProfileMenu()) event.preventDefault();
 });
 window.closeBoardOverlay = () => {
+  if (inbox.open) { inbox.close(); return true; }
   if (dialog.open) { dialog.close(); return true; }
   if (closeProfileMenu()) return true;
   if (drawer.open) { drawer.close(); return true; }

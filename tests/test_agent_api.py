@@ -38,7 +38,7 @@ class PersonalAPI(unittest.TestCase):
         if session is None:
             session = not path.startswith("/api/v1/")
         if session:
-            headers.update(Cookie="board_session=sso.test", Origin=f"http://127.0.0.1:{self.port}")
+            headers.update(Cookie="board_session=" + getattr(self, "cookie", "sso.test"), Origin=f"http://127.0.0.1:{self.port}")
         else:
             headers["Authorization"] = "Bearer " + self.token
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
@@ -123,6 +123,65 @@ class PersonalAPI(unittest.TestCase):
         self.call("DELETE", target)
         with server.database() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM comments").fetchone()[0], 0)
+
+    def test_notifications(self):
+        server.save_user("reader", "test-password")
+        other = self.call("POST", "/api/boards", {"title": "Second"}, 201)["id"]
+        with server.database() as db:
+            db.executemany("INSERT INTO members VALUES (?, 'reader','viewer')", [(self.board,), (other,)])
+            db.execute("INSERT INTO sessions VALUES (?,?,?)",
+                       (hashlib.sha256(b"sso.reader").hexdigest(), "reader", time.time() + 60))
+        inbox = "/api/v1/notifications"
+        owner = self.token
+        self.cookie = "sso.reader"
+        reader_token = self.issue(["read", "write"])
+        self.cookie = "sso.test"
+        task = {"board": self.board, "column": "todo", "title": "Demo", "assignees": ["reader", "owner"]}
+        card = self.call("POST", "/api/v1/cards", task, 201)["id"]
+        url = f"/api/v1/cards/{card}?board={self.board}"
+        comments = f"/api/v1/comments?board={self.board}&card={card}"
+        watch = comments.replace("comments", "watch")
+        self.assertEqual(self.call("GET", inbox)["unread"], 0)
+        self.token = reader_token
+        assigned = self.call("GET", inbox)["items"][0]
+        self.assertEqual((assigned["kind"], assigned["actor"]), ("assigned", "owner"))
+        self.assertTrue(self.call("POST", watch, {"watching": True})["watching"])
+        self.token = owner
+        self.call("POST", inbox, {"id": assigned["id"]})
+        self.call("PATCH", url, {"description": "Hello"})
+        self.call("PATCH", url, {"description": "Hello @reader!"})
+        self.call("PATCH", url, {"description": "Hello @reader! Again"})
+        self.call("PATCH", url, {"column": "__completed__"})
+        ident = self.call("POST", comments, {"text": "Hi @reader"}, 201)["id"]
+        self.call("PATCH", comments + "&id=" + ident, {"text": "Hi @reader!"})
+        self.call("PATCH", url, {"assignees": []})
+        self.call("POST", comments, {"text": "Watch only"}, 201)
+        self.call("POST", "/api/v1/cards", dict(task, board=other, assignees=[], description="@reader"), 201)
+        self.token = reader_token
+        data = self.call("GET", inbox)
+        self.assertEqual(data["unread"], 6)
+        self.assertEqual([x["kind"] for x in data["items"]],
+                         ["descriptionMention", "comment", "commentMention", "status", "descriptionMention", "assigned"])
+        self.assertEqual(data["items"][0]["boardTitle"], "Second")
+        self.assertEqual(self.call("POST", inbox, {"id": assigned["id"]})["unread"], 5)
+        self.cookie = "sso.reader"
+        self.assertEqual(self.call("GET", "/api/boards?active=" + self.board)["inbox"]["unread"], 5)
+        self.assertEqual(self.call("POST", "/api/notifications", {"through": data["latest"]})["unread"], 0)
+        self.assertFalse(self.call("POST", watch, {"watching": False})["watching"])
+        self.cookie = "sso.test"
+        snapshot = self.call("GET", "/api/boards/" + self.board)
+        content = snapshot["content"]
+        content["cards"][0]["description"] = "reader@example.org"
+        self.call("PUT", "/api/boards/" + self.board, {"content": content, "revision": snapshot["revision"]})
+        self.assertEqual(self.call("GET", inbox)["unread"], 0)
+        content["cards"][0]["description"] = "@reader"
+        self.call("PUT", "/api/boards/" + self.board, {"content": content, "revision": snapshot["revision"] + 1})
+        self.assertEqual(self.call("GET", inbox)["unread"], 1)
+        self.call("POST", "/api/boards/" + self.board, {"name": "reader", "role": "none"})
+        self.call("GET", watch, status=404)
+        self.assertEqual(len(self.call("GET", inbox)["items"]), 1)
+        self.call("DELETE", "/api/boards/" + other, {})
+        self.assertEqual(self.call("GET", inbox)["items"], [])
 
     def test_access(self):
         base = "/api/v1/boards"
