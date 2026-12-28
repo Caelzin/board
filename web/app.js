@@ -902,6 +902,42 @@ function watchButton(boardId, cardId) {
   return control;
 }
 
+function highlightMentions(target, value, members) {
+  const fragment = document.createDocumentFragment();
+  let start = 0;
+  for (const match of value.matchAll(/(?<![\p{L}\p{N}_.@-])@([\p{L}\p{N}_.@-]+)/gu)) {
+    const name = match[1].replace(/\.+$/, "");
+    if (!members.has(name)) continue;
+    fragment.append(value.slice(start, match.index), element("mark", "@" + name, "person-tag"));
+    start = match.index + name.length + 1;
+  }
+  fragment.append(value.slice(start));
+  target.replaceChildren(fragment);
+}
+
+function highlightField(text, members) {
+  const box = element("div", "", "mention-field");
+  const layer = element("div", "", "mention-layer");
+  layer.setAttribute("aria-hidden", "true");
+  text.replaceWith(box);
+  box.append(layer, text);
+  function align() {
+    layer.style.width = text.clientWidth + "px";
+    layer.scrollTop = text.scrollTop;
+  }
+  function paint() {
+    highlightMentions(layer, text.value + "\n", members);
+    align();
+  }
+  const observer = new ResizeObserver(align);
+  observer.observe(text);
+  dialog.addEventListener("close", () => observer.disconnect(), { once: true });
+  text.addEventListener("scroll", align);
+  text.addEventListener("input", paint);
+  paint();
+  return paint;
+}
+
 function mentionPicker(text) {
   const results = element("div", "", "mention-results");
   const members = board.assignees || [];
@@ -928,7 +964,7 @@ function mentionPicker(text) {
       return option;
     }));
     results.firstChild.classList.add("selected");
-    text.after(results);
+    text.parentElement.after(results);
     results.scrollTop = 0;
   });
   text.addEventListener("focusout", () => setTimeout(() => {
@@ -951,7 +987,7 @@ function mentionPicker(text) {
   });
 }
 
-function cardComments(board, card, editable) {
+function cardComments(board, card, editable, members, paintDescription) {
   const section = element("section", "", "card-comments");
   const list = element("div");
   const message = element("div", "", "form-error");
@@ -972,10 +1008,15 @@ function cardComments(board, card, editable) {
     try {
       if (!loading) {
         await api(url + (id ? "&id=" + id : ""), method, input ? { text: input.value } : null);
-        if (input) input.value = "";
+        if (input) {
+          input.value = "";
+          input.dispatchEvent(new Event("input"));
+        }
         loading = true;
       }
-      const comments = await api(url);
+      const { comments, mentions } = await api(url + "&highlight=1");
+      for (const name of mentions) members.add(name);
+      paintDescription();
       list.replaceChildren(...comments.map(renderComment));
     } catch (e) {
       message.textContent = e.status ? e.message : "Нет связи с сервером.";
@@ -1006,6 +1047,7 @@ function cardComments(board, card, editable) {
     if (cancel) actions.append(button("Отмена", cancel));
     actions.append(send);
     box.append(text, actions);
+    highlightField(text, members);
     mentionPicker(text);
     return box;
   }
@@ -1036,7 +1078,9 @@ function cardComments(board, card, editable) {
     if (editable && comment.canDelete) action("Удалить комментарий", "M6 6l12 12M18 6L6 18", () => {
       if (confirm("Удалить комментарий?")) update("DELETE", comment.id);
     });
-    row.append(header, element("div", comment.text, "comment-text"));
+    const text = element("div", "", "comment-text");
+    highlightMentions(text, comment.text, members);
+    row.append(header, text);
     return row;
   }
 
@@ -1217,7 +1261,10 @@ function openCard(card, highlightedTask = null) {
     const people = cardAssignees(current);
     current.assignees = add ? [...new Set([...people, name])] : people.filter(person => person !== name);
   }, true));
-  const fields = [titleField, field("Описание", description), cardComments(boardId, card.id, editable),
+  const members = new Set(board.assignees || []);
+  const descriptionField = field("Описание", description);
+  const paintDescription = highlightField(description, members);
+  const fields = [titleField, descriptionField, cardComments(boardId, card.id, editable, members, paintDescription),
     metadata, assignees, element("h3", "Подзадачи"), list];
   if (editable) fields.push(button("＋ Подзадача", () => {
     if (tasks.length >= 200) return;

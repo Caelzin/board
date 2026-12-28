@@ -191,6 +191,12 @@ dialog form, .done-list { display: grid; gap: .65rem; }
 .comment-header > div { flex: 1; min-width: 0; }
 .comment-header small { display: block; color: #536078; }
 .comment-text { white-space: pre-wrap; margin-top: .3rem; }
+.person-tag { background: #ccebd8; color: #174e34; border-radius: .22em; }
+.comment-text .person-tag { font-weight: 600; }
+.mention-field { position: relative; min-width: 0; background: white; border-radius: 6px; }
+.mention-layer { position: absolute; inset: 1px auto 1px 1px; overflow: hidden; white-space: pre-wrap; overflow-wrap: break-word; padding: .5rem .7rem; color: transparent; pointer-events: none; user-select: none; }
+.mention-layer .person-tag { color: transparent; }
+dialog .mention-field textarea { position: relative; display: block; background: transparent; }
 .comment-compose { display: grid; gap: .35rem; margin-top: .35rem; }
 .comment-compose .row { justify-content: flex-end; }
 .card-dialog > .dialog-close { position: absolute; inset: 0 0 auto auto; }

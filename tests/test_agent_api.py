@@ -103,6 +103,11 @@ class PersonalAPI(unittest.TestCase):
             db.execute("UPDATE boards SET owner='other'")
             db.execute("INSERT INTO members VALUES (?, 'owner','viewer')", (self.board,))
         self.assertFalse(self.call("GET", web)[1]["canEdit"])
+        with server.database() as db:
+            db.execute("UPDATE comments SET text=? WHERE id=?", ("@owner, @unknown mail@other", ident))
+        highlighted = self.call("GET", web + "&highlight=1")
+        self.assertEqual(highlighted["mentions"], ["owner"])
+        self.assertEqual(highlighted["comments"], self.call("GET", web))
         self.call("POST", web, {"text": "no"}, 403)
         self.call("DELETE", item, status=403)
         with server.database() as db:

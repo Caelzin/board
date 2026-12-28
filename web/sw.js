@@ -1,4 +1,4 @@
-const SHELL = "board-shell-v45";
+const SHELL = "board-shell-v48";
 const ASSETS = ["/", "/app.js", "/style.css", "/sortable.min.js"];
 
 self.addEventListener("install", event => {

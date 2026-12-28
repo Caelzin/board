@@ -40,7 +40,7 @@ def day(value):
     return date.fromisoformat(value).isoformat()
 
 
-def comments(db, account, name, method, query, body, now, scopes=("read", "write", "delete")):
+def comments(db, account, name, method, query, body, now, scopes=("read", "write", "delete"), *, highlight=False):
     if method not in ("GET", "POST", "PATCH", "DELETE"):
         return 405, {"error": "Метод не поддерживается"}
     keys = {"board", "card", "id"} if method in ("PATCH", "DELETE") else {"board", "card"}
@@ -48,7 +48,7 @@ def comments(db, account, name, method, query, body, now, scopes=("read", "write
         raise ValueError()
     board, card = query["board"][0], query["card"][0]
     row = db.execute("""
-        SELECT b.content, CASE WHEN b.owner=? THEN 'owner' ELSE m.role END AS role
+        SELECT b.content,b.owner, CASE WHEN b.owner=? THEN 'owner' ELSE m.role END AS role
         FROM boards b LEFT JOIN members m ON m.board=b.id AND m.name=?
         WHERE b.id=? AND (b.owner=? OR m.role IN ('editor','viewer'))
     """, (name, name, board, name)).fetchone()
@@ -69,6 +69,13 @@ def comments(db, account, name, method, query, body, now, scopes=("read", "write
             data.update(canEdit=editable and own and "write" in scopes,
                         canDelete=editable and "delete" in scopes and (own or row["role"] == "owner"))
             result.append(data)
+        if highlight:
+            names = notifications.mentions(task.get("description", ""))
+            for comment in result:
+                names.update(notifications.mentions(comment["text"]))
+            members = {row["owner"], *(m[0] for m in db.execute(
+                "SELECT name FROM members WHERE board=? AND role IN ('editor','viewer')", (board,)))}
+            return 200, {"comments": result, "mentions": sorted(names & members)}
         return 200, result
     if not editable:
         return 403, {"error": "Доска доступна только для чтения"}

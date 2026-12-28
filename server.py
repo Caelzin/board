@@ -677,7 +677,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/watch":
             return notifications.watch(db, session["account_id"], name, method, query, body)
         if path == "/api/comments":
-            return agent_api.comments(db, session["account_id"], name, method, query, body, now)
+            highlight = method == "GET" and query.pop("highlight", None) == ["1"]
+            return agent_api.comments(db, session["account_id"], name, method, query, body, now, highlight=highlight)
         if path == "/api/tokens" or path.startswith("/api/tokens/"):
             return agent_api.tokens(db, session["account_id"], path, method, body, now)
         if path == "/api/invites/join" and method == "POST":
