@@ -1090,6 +1090,12 @@ function cardComments(board, card, editable, members, paintDescription) {
   return section;
 }
 
+function removeCompletedCard(content, id) {
+  const index = content.cards.findIndex(card => card.id === id && card.done);
+  if (index < 0) return false;
+  content.cards.splice(index, 1);
+}
+
 function openCard(card, highlightedTask = null) {
   const editable = canEdit();
   const boardId = board.id;
@@ -1283,10 +1289,7 @@ function openCard(card, highlightedTask = null) {
     }
     pending.clear();
     clearTimeout(timer);
-    if (await change(next => {
-      if (!next.cards.find(item => item.id === card.id)?.done) return false;
-      next.cards = next.cards.filter(item => item.id !== card.id);
-    }) && dialog.firstElementChild === form) dialog.close();
+    if (await change(next => removeCompletedCard(next, card.id)) && dialog.firstElementChild === form) dialog.close();
   }, "danger")] : [];
   modal(null, fields, null, actions);
   dialog.firstElementChild.append(watchButton(boardId, card.id));
@@ -1467,6 +1470,22 @@ function cardView(card) {
   const heading = element("div", "", "card-heading");
   const title = button(card.title, () => { if (!dialog.open) openCard(card); }, "card-title");
   heading.append(title);
+  if (card.done && canEdit() && !android && !navigator.maxTouchPoints) {
+    const remove = button("", event => {
+      if (event.detail > 1 || drag) return;
+      change(next => {
+        if (offline || readDraft()?.id === board.id) {
+          notice("Для удаления дождись синхронизации с сервером.");
+          return false;
+        }
+        return removeCompletedCard(next, card.id);
+      });
+    }, "quick-delete danger");
+    remove.title = "Удалить карточку";
+    remove.setAttribute("aria-label", remove.title);
+    remove.append(lineIcon("M3 6h18 M9 6V3h6v3 M5 6l1 15h12l1-15 M10 10v7 M14 10v7"));
+    heading.append(remove);
+  }
   face.append(heading);
   const meta = element("div", "", "card-meta");
   if (card.description?.trim()) {
@@ -1671,7 +1690,7 @@ function boardCell(column, lane, entries) {
   boardSortable(stack, {
     group: "cards",
     draggable: ">.card",
-    filter: ".subtask-card, .add-card, .inline-title",
+    filter: ".subtask-card, .add-card, .inline-title, .quick-delete",
     preventOnFilter: false
   }, cardDrop);
   return cell;

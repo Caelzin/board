@@ -132,6 +132,12 @@ main:has(.scroller) { padding-inline-end: 0; padding-bottom: 0; }
 .card.completed > .card-face, .subtask-card.completed { color: var(--muted); box-shadow: none; }
 .card.completed > .card-face .card-title, .subtask-card.completed .card-title { text-decoration: line-through; }
 .card-heading, .subtask-card { display: flex; align-items: center; gap: .35rem; }
+.quick-delete { display: none; }
+@media (hover: hover) and (pointer: fine) {
+  .quick-delete { display: grid; visibility: hidden; position: relative; z-index: 1; padding: .15rem; border: 0; background: transparent; }
+  #workspace:not([data-moving]) .card:hover .quick-delete { visibility: visible; }
+  .quick-delete:hover { background: #fbe2e4; }
+}
 .card-title { border: 0; padding: .1rem; background: transparent; font-weight: 620; text-align: left; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .card-heading .card-title:hover, .subtask-card .card-title:hover { background: transparent; }
 .card-heading .card-title::after, .subtask-card .card-title::after { content: ""; position: absolute; inset: 0; cursor: pointer; }
