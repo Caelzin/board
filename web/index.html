@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#f6f7f4">
   <title>Доски</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/sortable.min.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -17,13 +18,12 @@
       </div>
       <div class="board-navigation">
         <nav id="boards" aria-labelledby="sidebar-title"></nav>
-        <button id="new-board" type="button">＋ Добавить</button>
+        <button id="new-board" class="add-action" type="button">＋ Добавить</button>
       </div>
       <footer class="sidebar-footer">
         <button id="account" type="button" aria-expanded="false" aria-controls="profile-menu">
           <span id="profile-initial" aria-hidden="true"></span>
           <span id="profile-name"></span>
-          <span aria-hidden="true">⋯</span>
         </button>
         <div id="profile-menu" hidden>
           <button id="account-settings" type="button">Настройки аккаунта</button>
@@ -40,7 +40,7 @@
           <label data-local-login hidden>Логин<input name="name" autocomplete="username" required></label>
           <label data-local-login hidden>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
           <button class="primary" data-local-login hidden>Войти</button>
-          <a id="sso-login" href="/sso/login" hidden>Войти</a>
+          <a id="sso-login" href="/sso/login" hidden>Вход или регистрация</a>
           <p id="sso-android-update" hidden>Для входа через Endls обнови приложение «Доски».</p>
         </form>
         <section id="workspace" hidden></section>

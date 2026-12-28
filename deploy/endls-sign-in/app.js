@@ -32,14 +32,15 @@ function saveAccounts(accounts, lastUsed) {
   try { localStorage.setItem(storageKey, JSON.stringify({ accounts: accounts.slice(0, 8), lastUsed })); } catch {}
 }
 
-function signIn(account) {
+function signIn(account, skipPicker = false) {
   const flow = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
   try { sessionStorage.setItem(flowKey, JSON.stringify({ appId, flow, started: Date.now() })); } catch {}
   const url = new URL(android ? app.androidStart : app.login);
   if (android) url.searchParams.set("challenge", challenge);
   url.searchParams.set("flow", flow);
   if (account) url.searchParams.set("account", account);
-  location.assign(url);
+  if (skipPicker) location.replace(url);
+  else location.assign(url);
 }
 
 function renderAccounts() {
@@ -103,10 +104,14 @@ if (!app) {
   status.hidden = false;
   status.textContent = "Открой вход из нужного сервиса.";
 } else if (!finishSignIn()) {
-  const appName = document.querySelector("#app-name");
-  appName.hidden = false;
-  appName.textContent = app.name;
-  newAccount.hidden = false;
-  newAccount.onclick = () => signIn();
-  renderAccounts();
+  if (savedAccounts().accounts.length === 0) {
+    signIn(undefined, true);
+  } else {
+    const appName = document.querySelector("#app-name");
+    appName.hidden = false;
+    appName.textContent = app.name;
+    newAccount.hidden = false;
+    newAccount.onclick = () => signIn();
+    renderAccounts();
+  }
 }

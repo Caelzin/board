@@ -12,29 +12,54 @@ const login = find("#login");
 const statusLine = find("#status");
 const cacheKey = "board:last";
 const returnBoardKey = "board:after-sign-in";
+const inviteKey = "board:invite";
+const narrowScreen = matchMedia("(max-width: 720px)");
 let session = null;
 let board = null;
 let offline = true;
-let saving = false;
 let syncing = null;
-let showDone = false;
+let expandedColumns = [];
 let draftBlocked = false;
+let draftConflict = null;
 let offlineReady = false;
 let drag = null;
+let creationDraft = null;
+const boardSortables = [];
+let signingOut = false;
 let mobileView = null;
 let ssoAvailable = false;
 let ssoOnly = false;
 
-if (android) {
-  document.documentElement.classList.add("android");
-  drawer.append(sidebar);
+if (android) document.documentElement.classList.add("android");
+
+function useDrawer() { return android || narrowScreen.matches; }
+
+function placeSidebar() {
+  if (useDrawer()) drawer.append(sidebar);
+  else {
+    if (drawer.open) drawer.close();
+    find("#shell").prepend(sidebar);
+  }
 }
+placeSidebar();
 
 function element(tag, value = "", className = "") {
   const item = document.createElement(tag);
   item.textContent = value;
   item.className = className;
   return item;
+}
+
+function lineIcon(path, className = "") {
+  const namespace = "http://www.w3.org/2000/svg";
+  const icon = document.createElementNS(namespace, "svg");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("class", "line-icon " + className);
+  icon.setAttribute("aria-hidden", "true");
+  const shape = document.createElementNS(namespace, "path");
+  shape.setAttribute("d", path);
+  icon.append(shape);
+  return icon;
 }
 
 function button(label, action, className = "") {
@@ -63,7 +88,7 @@ async function api(url, method = "GET", data = null) {
 
 function cache() {
   try {
-    localStorage.setItem(cacheKey, JSON.stringify({ session, board, mobileView }));
+    localStorage.setItem(cacheKey, JSON.stringify({ session, board, mobileView, expandedColumns }));
   } catch {
     // The board still works when storage is disabled.
   }
@@ -83,6 +108,8 @@ function signedOut() {
   session = null;
   board = null;
   mobileView = null;
+  expandedColumns = [];
+  creationDraft = null;
   try { localStorage.removeItem(cacheKey); } catch {}
   if (dialog.open) dialog.close();
   closeNavigation();
@@ -101,16 +128,8 @@ function report(error) {
 
 async function flush(current, pending) {
   const url = "boards/" + pending.id;
-  const data = { revision: pending.revision, content: pending.content };
-  let overwritten = false;
-  try { await api(url, "PUT", data); }
-  catch (error) {
-    if (error.status !== 409) throw error;
-    await api(url, "PUT", { ...data, overwrite: true });
-    overwritten = true;
-  }
+  await api(url, "PUT", { revision: pending.revision, content: pending.content });
   if (readDraft(current)?.changeId === pending.changeId) localStorage.removeItem(draftKey(current));
-  return overwritten;
 }
 
 function sync(id = board?.id) {
@@ -119,45 +138,57 @@ function sync(id = board?.id) {
 }
 
 async function refreshBoard(id) {
-  saving = true;
-  try {
-    let current = await api("boards");
-    const pending = readDraft(current);
-    let overwritten = false;
-    draftBlocked = false;
-    if (pending) {
-      const access = current.boards.find(item => item.id === pending.id);
-      if (access && ["owner", "editor"].includes(access.role)) {
-        overwritten = await flush(current, pending);
-        current = await api("boards");
-      } else {
+  const url = "boards?active=" + encodeURIComponent(id || "");
+  let { board: snapshot, ...current } = await api(url);
+  const pending = readDraft(current);
+  if (drag && !pending && id === board?.id) return;
+  const wasBlocked = draftBlocked;
+  const wasOffline = offline;
+  draftBlocked = false;
+  if (pending) {
+    const access = current.boards.find(item => item.id === pending.id);
+    draftBlocked = draftConflict === pending.changeId || !access || !["owner", "editor"].includes(access.role);
+    if (!draftBlocked) {
+      try {
+        await flush(current, pending);
+        ({ board: snapshot, ...current } = await api(url));
+      } catch (error) {
+        if (error.status !== 409) throw error;
         draftBlocked = true;
+        draftConflict = pending.changeId;
       }
     }
-    const selected = current.boards.find(item => item.id === id) || current.boards[0];
-    const snapshot = selected ? await api("boards/" + selected.id) : null;
-    session = current;
-    board = snapshot;
-    offline = false;
-    offlineReady = true;
-    cache();
-    render();
-    notice(draftBlocked ? "Доступ к черновику изменился. Черновик остался на этом устройстве."
-      : overwritten ? "Конфликт синхронизации: сохранена последняя локальная версия доски." : "");
-  } finally { saving = false; }
+  }
+  const changed = !offlineReady || wasOffline || draftBlocked !== wasBlocked ||
+    JSON.stringify(current) !== JSON.stringify(session) ||
+    snapshot?.id !== board?.id || snapshot?.role !== board?.role ||
+    (snapshot?.revision !== board?.revision && (!pending || JSON.stringify(snapshot?.content) !== JSON.stringify(board?.content))) ||
+    JSON.stringify(snapshot?.assignees) !== JSON.stringify(board?.assignees) ||
+    JSON.stringify(snapshot?.displayNames) !== JSON.stringify(board?.displayNames) ||
+    JSON.stringify(snapshot?.members) !== JSON.stringify(board?.members);
+  session = current;
+  board = snapshot;
+  offline = false;
+  offlineReady = true;
+  if (changed || pending) cache();
+  if (changed) render();
+  if (draftBlocked) notice(draftConflict === pending?.changeId
+    ? "Доску изменили на другом устройстве. Локальный черновик сохранён."
+    : "Доступ к черновику изменился. Черновик остался на этом устройстве.");
+  else if (wasBlocked || wasOffline || pending) notice();
 }
 
 function canEdit() {
   return offlineReady && session?.accountId && !draftBlocked && board && ["owner", "editor"].includes(board.role);
 }
 
-async function change(update) {
+async function change(update, redraw = render) {
   const id = board?.id;
   while (syncing) await syncing.catch(report);
   if (!canEdit() || board.id !== id) return false;
   const next = structuredClone(board.content);
-  update(next);
-  const pending = { id: board.id, content: next, revision: board.revision, changeId: crypto.randomUUID() };
+  if (update(next) === false) return false;
+  const pending = { id, content: next, revision: board.revision, changeId: crypto.randomUUID() };
   try { localStorage.setItem(draftKey(), JSON.stringify(pending)); }
   catch {
     notice("Устройство не смогло сохранить черновик. Освободи место и повтори.");
@@ -167,7 +198,7 @@ async function change(update) {
   const listed = session.boards.find(item => item.id === board.id);
   if (listed) listed.title = next.title;
   cache();
-  render();
+  redraw();
   if (offline) notice("Изменения сохранены на устройстве. Ждём подключения.");
   else await sync(board.id).catch(report);
   return true;
@@ -194,21 +225,39 @@ function select(name, values, active) {
   return control;
 }
 
-function modal(title, fields, submit, extras = []) {
+function modal(title, fields, submit, extras = [], lockFields = false) {
   const form = element("form");
   const actions = element("div", "", "row");
   const save = element("button", "Сохранить", "primary");
   if (submit) actions.append(save);
-  actions.append(button("Закрыть", () => dialog.close()), ...extras);
-  form.append(element("h2", title), ...fields, actions);
+  const close = button("×", () => dialog.close(), "icon-button dialog-close");
+  close.setAttribute("aria-label", "Закрыть");
+  close.title = "Закрыть";
+  if (title) {
+    const header = element("div", "", "dialog-header");
+    header.append(element("h2", title), close);
+    form.append(header);
+  } else {
+    form.classList.add("card-dialog");
+    form.append(close);
+  }
+  actions.append(...extras);
+  form.append(...fields);
+  if (submit || extras.length) form.append(actions);
   form.onsubmit = async event => {
     event.preventDefault();
-    if (!submit) return;
-    save.disabled = true;
+    if (!submit || save.disabled) return;
+    const data = Object.fromEntries(new FormData(form));
+    const controls = lockFields ? [...form.querySelectorAll("input, select, textarea, button:not(.dialog-close)")] : [save];
+    const enabled = controls.filter(control => !control.disabled);
+    for (const control of enabled) control.disabled = true;
     try {
-      if (await submit(Object.fromEntries(new FormData(form)))) dialog.close();
-    } finally { save.disabled = false; }
+      if (await submit(data) && dialog.open && dialog.firstElementChild === form) dialog.close();
+    } finally {
+      for (const control of enabled) control.disabled = false;
+    }
   };
+  dialog.setAttribute("aria-label", title || "Карточка");
   dialog.replaceChildren(form);
   if (!dialog.open) dialog.showModal();
 }
@@ -226,12 +275,6 @@ function ask(title, initial, action) {
     }
     return action(value);
   });
-}
-
-function boardLink() {
-  const url = new URL(location.href);
-  url.searchParams.set("board", board.id);
-  return url.href;
 }
 
 function passwordInput(name, autocomplete) {
@@ -270,17 +313,20 @@ function accountForm(rename) {
 }
 
 async function logout() {
-  if (saving) return;
-  if (readDraft()) {
-    notice("Перед выходом дождись синхронизации изменений.");
-    return;
-  }
+  if (signingOut) return;
+  signingOut = true;
   try {
+    while (syncing) await syncing.catch(report);
+    if (readDraft()) {
+      notice("Перед выходом дождись синхронизации изменений.");
+      return;
+    }
     await api("logout", "POST", {});
     signedOut();
     if (ssoOnly && (!android || androidSSO)) location.assign(find("#sso-login").href);
     notice();
   } catch (error) { report(error); }
+  finally { signingOut = false; }
 }
 
 function showProfileMenu(open) {
@@ -346,306 +392,716 @@ function editUser(user) {
 }
 
 function boardMenu() {
+  const snapshot = board;
+  const owner = snapshot.role === "owner";
   const fields = [];
-  if (board.role === "owner" && !offline) {
-    const list = element("ul");
-    for (const member of board.members) list.append(element("li", member.name + " · " +
-      (member.role === "editor" ? "редактирование" : "просмотр")));
-    const name = input("name");
-    name.required = true;
-    fields.push(list, field("Логин участника", name), field("Доступ", select("role", [
-      ["viewer", "Просмотр"], ["editor", "Редактирование"], ["none", "Отозвать"]
-    ], "viewer")));
-  }
-  const extras = [
-    button(showDone ? "Скрыть выполненное" : "Показать выполненное", () => {
-      showDone = !showDone;
-      dialog.close();
-      render();
-    }),
-    button("Обновить", () => { dialog.close(); sync().catch(report); }),
-    button("Ссылка", async () => {
-      try { await navigator.clipboard.writeText(boardLink()); notice("Ссылка скопирована"); }
-      catch { prompt("Ссылка на доску", boardLink()); }
-    })
-  ];
-  if (canEdit()) extras.push(button("Переименовать", () => ask("Переименовать доску", board.content.title,
-    title => change(content => { content.title = title; }))));
-  if (canEdit()) for (const [key, label] of [["columns", "столбец"], ["lanes", "дорожку"]]) {
-    extras.push(button("Добавить " + label, () => ask("Добавить " + label, "",
-      title => change(content => { content[key].push({ id: crypto.randomUUID(), title }); }))));
-  }
-  if (draftBlocked && readDraft()) extras.push(button("Удалить локальный черновик", () => {
+  if (owner) fields.push(accessSettings(snapshot));
+  if (draftBlocked && readDraft()) fields.push(button("Удалить локальный черновик", () => {
     if (!confirm("Удалить несинхронизированные изменения с этого устройства?")) return;
     localStorage.removeItem(draftKey());
     dialog.close();
     sync().catch(report);
   }, "danger"));
-  modal("Меню доски", fields, fields.length ? async data => {
-    try {
-      await api("boards/" + board.id, "POST", { ...data, name: data.name.trim() });
-      await sync();
-      return true;
-    } catch (error) { report(error); return false; }
-  } : null, extras);
+  const error = element("div");
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  const showError = message => {
+    error.textContent = message;
+    error.hidden = false;
+    return false;
+  };
+  const actions = [];
+  if (owner && !offline) {
+    const link = input("");
+    link.readOnly = true;
+    const linkField = field("Ссылка с правом редактирования", link);
+    linkField.hidden = true;
+    const share = button("Поделиться доской", async () => {
+      share.disabled = true;
+      error.hidden = true;
+      try {
+        const { token } = await api("boards/" + snapshot.id + "/invite", "POST", {});
+        link.value = location.origin + "/#invite=" + encodeURIComponent(token);
+        linkField.hidden = false;
+        try { await navigator.clipboard.writeText(link.value); }
+        catch { link.focus(); link.select(); }
+      } catch (failure) { showError(failure.message || "Не удалось создать приглашение."); }
+      finally { share.disabled = false; }
+    });
+    fields.push(settingsSection("Приглашение", [share, linkField]));
+  }
+  if (!offline) {
+    const remove = button(owner ? "Удалить доску" : "Покинуть доску", async () => {
+      if (owner && !confirm("Удалить доску «" + snapshot.content.title + "» со всеми карточками? Восстановить её не получится.")) return;
+      if (!owner && !confirm("Покинуть доску «" + snapshot.content.title + "»?")) return;
+      const form = dialog.firstElementChild;
+      const account = session;
+      remove.disabled = true;
+      error.hidden = true;
+      try {
+        while (syncing) await syncing.catch(report);
+        if (!account || session?.accountId !== account.accountId) return;
+        if (!owner && readDraft(account)?.id === snapshot.id) {
+          showError("Дождись сохранения изменений перед выходом с доски.");
+          return;
+        }
+        await api("boards/" + snapshot.id + (owner ? "" : "/leave"), owner ? "DELETE" : "POST", {});
+        while (syncing) await syncing.catch(report);
+        if (readDraft(account)?.id === snapshot.id) localStorage.removeItem(draftKey(account));
+        if (session?.accountId !== account.accountId) return;
+        session.boards = session.boards.filter(item => item.id !== snapshot.id);
+        if (board?.id === snapshot.id) board = null;
+        if (new URL(location.href).searchParams.get("board") === snapshot.id) {
+          history.replaceState(null, "", "/");
+        }
+        if (mobileView?.board === snapshot.id) mobileView = null;
+        if (dialog.open && dialog.firstElementChild === form) dialog.close();
+        cache();
+        render();
+        await sync().catch(report);
+      } catch (failure) {
+        if (failure.status === 401) signedOut();
+        else showError(failure.message || "Не удалось выполнить действие.");
+      } finally { remove.disabled = false; }
+    }, "danger");
+    actions.push(remove);
+  }
+  fields.push(error);
+  modal("Меню доски", fields, null, actions);
 }
 
-function editGroup(key, id) {
-  const content = board.content;
-  const group = content[key].find(item => item.id === id);
-  const label = key === "columns" ? "столбец" : "дорожку";
-  const placement = key === "columns" ? "column" : "lane";
-  const extras = [];
-  if (content[key].length > 1) extras.push(button("Удалить", async () => {
-    const target = content[key].find(item => item.id !== id);
-    if (!confirm("Удалить " + label + "? Карточки перейдут в «" + target.title + "».")) return;
-    if (await change(next => {
-      next[key] = next[key].filter(item => item.id !== id);
-      for (const card of next.cards) if (card[placement] === id) card[placement] = target.id;
-    })) dialog.close();
-  }, "danger"));
-  const title = input("title", group.title);
-  title.required = true;
-  modal("Настроить " + label, [field("Название", title)], data => data.title.trim() && change(next => {
-    next[key].find(item => item.id === id).title = data.title.trim();
-  }), extras);
+function renameBoard(snapshot) {
+  const rename = title => board?.id === snapshot.id && change(next => { next.title = title; });
+  if (snapshot.role !== "owner") return ask("Переименовать доску", snapshot.content.title, rename);
+
+  const title = input("title", snapshot.content.title);
+  title.required = title.autofocus = true;
+  const initialDescription = snapshot.content.description || "";
+  const description = element("textarea");
+  Object.assign(description, { name: "description", rows: 3, value: initialDescription, maxLength: 20000 });
+  modal("Переименовать доску", [field("Название", title), field("Описание", description)], data => {
+    const name = data.title.trim();
+    const notes = data.description.trim();
+    if (!name || board?.id !== snapshot.id || board.role !== "owner") return false;
+    return change(next => {
+      if (name !== snapshot.content.title) next.title = name;
+      if (notes !== initialDescription) next.description = notes;
+    });
+  });
+}
+
+function settingsSection(title, fields) {
+  const section = element("section", "", "settings-section");
+  section.append(element("h3", title), ...fields);
+  return section;
+}
+
+function accessSettings(snapshot) {
+  const owner = session.name;
+  const list = element("ul", "", "settings-members");
+  const name = input("");
+  name.autocomplete = "off";
+  name.maxLength = 90;
+  name.placeholder = "Имя или логин";
+  const role = select("", [["viewer", "Просмотр"], ["editor", "Редактирование"], ["none", "Отозвать"]], "viewer");
+  const editor = element("div", "", "settings-member-editor");
+  const results = element("ul", "", "settings-members member-results");
+  const message = element("p", "", "form-error");
+  message.setAttribute("role", "status");
+  editor.hidden = true;
+  message.hidden = true;
+  let selected = null;
+  let searchTimer;
+  let searchVersion = 0;
+  const feedback = text => {
+    message.textContent = text;
+    message.hidden = !text;
+  };
+  const clearSearch = () => {
+    clearTimeout(searchTimer);
+    ++searchVersion;
+    results.replaceChildren();
+    feedback("");
+  };
+  const choose = person => {
+    selected = person;
+    name.value = person.name;
+    save.disabled = false;
+    clearSearch();
+    role.focus();
+  };
+  const open = member => {
+    if (name.disabled) return;
+    clearSearch();
+    selected = member || null;
+    name.value = member ? member.displayName || personLabel(member.name, snapshot) : "";
+    role.value = member?.role || "viewer";
+    role.options[2].hidden = !member;
+    role.options[2].disabled = !member;
+    name.readOnly = !!member;
+    save.disabled = !member;
+    editor.hidden = false;
+    (member ? role : name).focus();
+  };
+  const close = () => {
+    clearSearch();
+    editor.hidden = true;
+    add.focus();
+  };
+  const save = button("Сохранить доступ", async () => {
+    if (!selected || save.disabled) return;
+    const person = selected;
+    save.disabled = name.disabled = role.disabled = cancel.disabled = true;
+    feedback("");
+    try {
+      const { members } = await api("boards/" + snapshot.id, "POST", {
+        name: person.name, role: role.value, ...(person.id ? { subject: person.id } : {})
+      });
+      draw(members);
+      close();
+      pollBoard();
+    } catch (error) {
+      if (error.status === 401) signedOut();
+      else feedback(error.status ? error.message : "Нет связи с сервером. Повтори попытку.");
+    } finally {
+      save.disabled = name.disabled = role.disabled = cancel.disabled = false;
+    }
+  }, "primary");
+  const cancel = button("Отмена", close);
+  const controls = element("div", "", "row");
+  controls.append(save, cancel);
+  editor.append(field("Поиск по Endls", name), results, field("Права", role), controls, message);
+  name.oninput = () => {
+    clearSearch();
+    selected = null;
+    save.disabled = true;
+    const term = name.value.trim();
+    if (term.length < 2) return;
+    const version = searchVersion;
+    searchTimer = setTimeout(async () => {
+      try {
+        const { people } = await api("boards/" + snapshot.id + "/participants?q=" + encodeURIComponent(term));
+        if (version !== searchVersion || !dialog.open || !editor.isConnected) return;
+        if (!people.length) feedback("В Endls ничего не найдено");
+        for (const person of people) {
+          const row = element("li");
+          const text = person.displayName && person.displayName !== person.name
+            ? person.displayName + " · " + person.name : person.name;
+          row.append(button(text, () => choose(person), "settings-member"));
+          results.append(row);
+        }
+      } catch (error) {
+        if (version === searchVersion) feedback(error.status ? error.message : "Нет связи с каталогом Endls");
+      }
+    }, 250);
+  };
+  name.onkeydown = event => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    if (selected) save.click();
+    else results.querySelector("button")?.focus();
+  };
+  const add = button("＋ Добавить участника", () => open(), "add-action");
+  function draw(members) {
+    list.replaceChildren(element("li", personLabel(owner, snapshot) + " · Владелец"));
+    for (const member of members) {
+      const row = element("li");
+      const description = (member.displayName || personLabel(member.name, snapshot)) +
+        " · " + (member.role === "editor" ? "Редактирование" : "Просмотр");
+      if (offline) row.textContent = description;
+      else row.append(button(description, () => open(member), "settings-member"));
+      list.append(row);
+    }
+  }
+  draw(snapshot.members || []);
+  return settingsSection("Доступ", offline ? [list] : [list, add, editor]);
 }
 
 function makeCard(column, lane, title) {
-  return { id: crypto.randomUUID(), title, column, lane, description: "", assignee: "", due: "", subtasks: [], done: false };
+  return { id: crypto.randomUUID(), title, column, lane, description: "", assignees: [], due: "", subtasks: [], done: false };
 }
 
-function cardActions(card) {
-  return [
-    button(card.done ? "Вернуть" : "Готово", async () => {
-      if (await change(next => {
-        const target = next.cards.find(item => item.id === card.id);
-        target.done = !target.done;
-        target.completedAt = target.done ? Date.now() : 0;
-      })) dialog.close();
-    }),
-    button("Удалить", async () => {
-      if (confirm("Удалить карточку и её подзадачи?") && await change(next => {
-        next.cards = next.cards.filter(item => item.id !== card.id);
-      })) dialog.close();
-    }, "danger")
-  ];
+function setCardDone(card, done) {
+  if (Boolean(card.done) === done) return;
+  card.done = done;
+  card.completedAt = done ? Date.now() : 0;
 }
 
-function openCard(card, actionsOnly = false) {
+function cardAssignees(card) { return card.assignees || (card.assignee ? [card.assignee] : []); }
+
+function personLabel(name, snapshot = board) {
+  return snapshot?.displayNames && Object.hasOwn(snapshot.displayNames, name) ? snapshot.displayNames[name] : name;
+}
+
+function assigneeTag(name, action) {
+  const classes = "card-assignee" + (action ? " assignee-chip" : name === session?.name ? "" : " other-assignee");
+  const label = personLabel(name);
+  return action ? button(label, action, classes) : element("span", label, classes);
+}
+
+function assigneeChips(card, editable, onChange) {
+  const section = element("div", "", "card-assignees");
+  const list = element("div", "", "assignee-chips");
+  list.setAttribute("role", "group");
+  list.setAttribute("aria-label", "Исполнители");
+  const selected = new Set(cardAssignees(card));
+  const label = element("span", "Исполнители (" + selected.size + ")");
+  section.append(label, list);
+  const people = editable ? new Set([...(board.assignees || []), ...selected]) : selected;
+  for (const name of people) {
+    const chip = assigneeTag(name, editable ? () => {
+      const add = !selected.has(name);
+      if (add && !board.assignees?.includes(name)) return;
+      if (add) selected.add(name);
+      else selected.delete(name);
+      label.textContent = "Исполнители (" + selected.size + ")";
+      chip.setAttribute("aria-pressed", String(add));
+      if (!add && !board.assignees?.includes(name)) chip.remove();
+      onChange(name, add);
+    } : null);
+    if (editable) chip.setAttribute("aria-pressed", String(selected.has(name)));
+    list.append(chip);
+  }
+  if (!editable && !people.size) list.append(element("span", "Без исполнителей"));
+  return section;
+}
+
+const priorities = { low: ["↓", "Низкий"], normal: ["=", "Обычный"], high: ["↑", "Высокий"] };
+
+function priorityPicker(card, editable, setPriority) {
+  const section = element("div", "", "card-assignees");
+  const controls = element("div", "", "priority-options");
+  controls.setAttribute("role", "group");
+  controls.setAttribute("aria-label", "Важность");
+  const selected = card.priority || "normal";
+  for (const [key, [icon, label]] of Object.entries(priorities)) {
+    const control = button(icon, () => {
+      for (const sibling of controls.children) sibling.setAttribute("aria-pressed", String(sibling === control));
+      setPriority(key);
+    }, "icon-button priority-" + key);
+    control.disabled = !editable;
+    control.setAttribute("aria-label", label);
+    control.title = label;
+    control.setAttribute("aria-pressed", String(selected === key));
+    controls.append(control);
+  }
+  section.append(element("span", "Приоритет"), controls);
+  return section;
+}
+
+function openCard(card, highlightedTask = null) {
   const editable = canEdit();
-  if (actionsOnly && editable) return modal(card.title, [], null, cardActions(card));
-  const content = board.content;
+  const boardId = board.id;
   const title = input("title", card.title);
   title.required = true;
+  const titleField = field("Название", title);
+  titleField.classList.add("card-title-field");
   const description = element("textarea");
-  Object.assign(description, { name: "description", rows: 4, value: card.description, maxLength: 20000 });
-  const details = element("details");
-  const preview = (card.description || "").trim().split("\n")[0].slice(0, 100);
-  details.append(element("summary", preview || "Описание"), field("Описание", description));
-  const assignee = input("assignee", card.assignee);
-  const due = input("due", card.due, "date");
-  const column = select("column", content.columns.map(item => [item.id, item.title]), card.column);
-  const lane = select("lane", content.lanes.map(item => [item.id, item.title]), card.lane);
+  Object.assign(description, { name: "description", rows: 4, value: card.description ?? "", maxLength: 20000 });
+  const due = input("due", card.due ?? "", "date");
   const tasks = structuredClone(card.subtasks);
+  const knownTasks = new Set(tasks.map(task => task.id));
+  const pending = new Map();
+  const error = element("p", "", "form-error");
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  let timer;
+  let saving = false;
+
+  async function flush() {
+    clearTimeout(timer);
+    if (saving || !pending.size || board?.id !== boardId) return;
+    saving = true;
+    try {
+      while (pending.size && board?.id === boardId) {
+        const batch = [...pending];
+        pending.clear();
+        let problem = "";
+        const saved = await change(next => {
+          const current = next.cards.find(item => item.id === card.id);
+          if (!current) {
+            problem = "Карточка больше недоступна.";
+            return false;
+          }
+          for (const [, update] of batch) {
+            problem = update(current) || "";
+            if (problem) return false;
+          }
+        });
+        if (!saved) {
+          error.textContent = problem || "Не удалось сохранить изменения карточки.";
+          error.hidden = false;
+          for (const [key, update] of batch) if (!pending.has(key)) pending.set(key, update);
+          break;
+        }
+        error.hidden = true;
+        const current = board?.content.cards.find(item => item.id === card.id);
+        for (const task of current?.subtasks || []) knownTasks.add(task.id);
+      }
+    } finally { saving = false; }
+  }
+
+  function queue(key, update, immediate = false) {
+    pending.set(key, update);
+    clearTimeout(timer);
+    if (immediate) void flush();
+    else timer = setTimeout(flush, 350);
+  }
+
+  function setField(key, value, immediate = false) {
+    queue(key, current => { current[key] = value; }, immediate);
+  }
+
+  if (editable) {
+    title.oninput = () => {
+      const value = title.value.trim();
+      if (value) setField("title", value);
+      else pending.delete("title");
+    };
+    title.onblur = flush;
+    description.oninput = () => setField("description", description.value);
+    description.onblur = flush;
+  } else {
+    for (const control of [title, description, due]) control.disabled = true;
+  }
+
+  function saveTask(task, field, immediate = false) {
+    const title = task.title.trim();
+    const key = task.id + ":" + field;
+    if (!title) {
+      pending.delete(key);
+      return;
+    }
+    const value = field === "title" ? title : task.done;
+    const draft = { ...task, title };
+    queue(key, current => {
+      const existing = current.subtasks.find(item => item.id === task.id);
+      if (existing) existing[field] = value;
+      else if (!knownTasks.has(task.id) && current.subtasks.length < 200) current.subtasks.push(draft);
+      else return "Подзадача больше недоступна или список заполнен.";
+    }, immediate);
+  }
+
   const list = element("div", "", "done-list");
   function taskFields() {
     list.replaceChildren();
     tasks.forEach((task, index) => {
-      const row = element("div", "", "row");
+      const row = element("div", "", "subtask-field");
+      row.dataset.task = task.id;
       const check = input("", "", "checkbox");
       check.checked = task.done;
       check.disabled = !editable;
       check.setAttribute("aria-label", "Выполнена");
-      check.onchange = () => { task.done = check.checked; };
+      check.onchange = () => {
+        if (!task.title.trim()) {
+          check.checked = task.done;
+          name.reportValidity();
+          return;
+        }
+        task.done = check.checked;
+        saveTask(task, "done", true);
+      };
       const name = input("", task.title);
       name.setAttribute("aria-label", "Подзадача");
       name.required = true;
       name.readOnly = !editable;
-      name.oninput = () => { task.title = name.value; };
+      name.oninput = () => {
+        task.title = name.value;
+        saveTask(task, "title");
+      };
+      name.onblur = flush;
       row.append(check, name);
       if (editable) {
-        if (index > 0) row.append(button("Выше", () => {
-          [tasks[index - 1], tasks[index]] = [task, tasks[index - 1]];
+        const remove = button("×", () => {
+          tasks.splice(index, 1);
+          pending.delete(task.id + ":title");
+          pending.delete(task.id + ":done");
+          queue(task.id + ":remove", current => {
+            current.subtasks = current.subtasks.filter(item => item.id !== task.id);
+          }, true);
           taskFields();
-        }));
-        row.append(button("Убрать", () => { tasks.splice(index, 1); taskFields(); }, "danger"));
+        }, "icon-button");
+        remove.setAttribute("aria-label", "Удалить подзадачу");
+        remove.title = "Удалить подзадачу";
+        row.append(remove);
       }
       list.append(row);
     });
   }
   taskFields();
-  if (!editable) {
-    for (const control of [title, description, assignee, due, column, lane]) control.disabled = true;
+
+  const dateField = element("div", "", "card-date-field");
+  due.id = "card-due-input";
+  const dateLabel = element("label", "Срок");
+  dateLabel.htmlFor = due.id;
+  const dateInput = element("div", "", "card-date-input");
+  dateInput.append(due);
+  if (editable) {
+    const clear = button("×", () => {
+      due.value = "";
+      due.onchange();
+      due.focus();
+    }, "icon-button date-clear");
+    clear.setAttribute("aria-label", "Сбросить срок");
+    clear.title = "Сбросить срок";
+    clear.hidden = !due.value;
+    due.onchange = () => {
+      clear.hidden = !due.value;
+      setField("due", due.value, true);
+    };
+    dateInput.append(clear);
   }
-  const fields = [
-    field("Название", title), details, field("Исполнитель", assignee), field("Срок", due),
-    field("Столбец", column), field("Дорожка", lane), element("h3", "Подзадачи"), list
-  ];
+  dateField.append(dateLabel, dateInput);
+  const metadata = element("div", "", "card-fields");
+  metadata.append(priorityPicker(card, editable, value => setField("priority", value, true)), dateField);
+  const assignees = assigneeChips(card, editable, (name, add) => queue("assignee:" + name, current => {
+    if (add && !board.assignees?.includes(name)) return "Этот исполнитель больше не участник доски";
+    const people = cardAssignees(current);
+    current.assignees = add ? [...new Set([...people, name])] : people.filter(person => person !== name);
+  }, true));
+  const fields = [titleField, field("Описание", description), metadata, assignees, element("h3", "Подзадачи"), list];
   if (editable) fields.push(button("＋ Подзадача", () => {
+    if (tasks.length >= 200) return;
     tasks.push({ id: crypto.randomUUID(), title: "", done: false });
     taskFields();
     list.lastElementChild.querySelector("input[type=text]").focus();
-  }));
-  modal("Карточка", fields, editable ? data => {
-    if (!data.title.trim() || tasks.some(task => !task.title.trim())) return false;
-    return change(next => Object.assign(next.cards.find(item => item.id === card.id), {
-      ...data, title: data.title.trim(), subtasks: tasks.map(task => ({ ...task, title: task.title.trim() }))
-    }));
-  } : null, editable ? [button("⋯", () => openCard(card, true))] : []);
-}
-
-function move(destination, target) {
-  const source = drag;
-  if (!source || !canEdit()) return;
-  if (source.task && (!target || source.card === target.id && source.task === destination.task)) return;
-  if (!source.task && source.card === target?.id) return;
-  change(content => {
-    const origin = content.cards.find(item => item.id === source.card);
-    if (source.task) {
-      const to = content.cards.find(item => item.id === target.id);
-      const index = origin.subtasks.findIndex(item => item.id === source.task);
-      const [task] = origin.subtasks.splice(index, 1);
-      const position = to.subtasks.findIndex(item => item.id === destination.task);
-      to.subtasks.splice(position < 0 ? to.subtasks.length : position, 0, task);
+  }, "add-action"));
+  fields.push(error);
+  const actions = editable && card.done ? [button("Удалить карточку", async () => {
+    const form = dialog.firstElementChild;
+    while (syncing) await syncing.catch(report);
+    if (offline || readDraft()?.id === boardId) {
+      error.textContent = "Для удаления дождись синхронизации с сервером.";
+      error.hidden = false;
       return;
     }
-    origin.column = destination.column;
-    origin.lane = destination.lane || origin.lane;
-    content.cards.splice(content.cards.indexOf(origin), 1);
-    const position = content.cards.findIndex(item => item.id === target?.id);
-    content.cards.splice(position < 0 ? content.cards.length : position, 0, origin);
+    pending.clear();
+    clearTimeout(timer);
+    if (await change(next => {
+      if (!next.cards.find(item => item.id === card.id)?.done) return false;
+      next.cards = next.cards.filter(item => item.id !== card.id);
+    }) && dialog.firstElementChild === form) dialog.close();
+  }, "danger")] : [];
+  modal(null, fields, null, actions);
+  if (highlightedTask) requestAnimationFrame(() => {
+    const task = Array.from(list.children).find(row => row.dataset.task === highlightedTask);
+    if (!task?.isConnected || !dialog.open) return;
+    task.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
+    task.classList.add("subtask-highlight");
   });
-}
-
-function draggable(item, source) {
-  item.draggable = true;
-  item.ondragstart = event => {
-    event.stopPropagation();
-    event.dataTransfer.setData("text/plain", source.task || source.card);
-    event.dataTransfer.effectAllowed = "move";
-    drag = source;
-  };
-  item.ondragend = () => { drag = null; };
-}
-
-function dropzone(item, destination, target) {
-  item.boardDrop = { destination, target };
-  item.ondragover = event => {
-    if (!drag || drag.task && !target) return;
-    event.preventDefault();
-    event.stopPropagation();
-    item.classList.add("over");
-  };
-  item.ondragleave = () => item.classList.remove("over");
-  item.ondrop = event => {
-    if (!drag || drag.task && !target) return;
-    event.preventDefault();
-    event.stopPropagation();
-    item.classList.remove("over");
-    move(destination, target);
-  };
-}
-
-function touchHandle(source, label) {
-  const handle = button("⠿", () => {}, "touch-handle");
-  handle.setAttribute("aria-label", label);
-  let hovered;
-  function clear() {
-    hovered?.classList.remove("over");
-    hovered = null;
-    drag = null;
+  if (editable) {
+    const sort = window.Sortable?.create(list, {
+      ...sortableMotion,
+      fallbackOnBody: false,
+      draggable: ">.subtask-field",
+      filter: "input, button",
+      preventOnFilter: false,
+      onEnd: event => {
+        const { oldIndex, newIndex, originalEvent } = event;
+        const hit = releaseTarget(event);
+        if (originalEvent?.type.endsWith("cancel") || (hit !== undefined && !list.contains(hit))) {
+          queueMicrotask(taskFields);
+          return;
+        }
+        if (oldIndex === newIndex) return;
+        tasks.splice(newIndex, 0, tasks.splice(oldIndex, 1)[0]);
+        const order = tasks.map(task => task.id);
+        queueMicrotask(() => {
+          taskFields();
+          queue("task-order", current => {
+            const byId = new Map(current.subtasks.map(task => [task.id, task]));
+            current.subtasks = [...order.map(id => byId.get(id)).filter(Boolean),
+              ...current.subtasks.filter(task => !order.includes(task.id))];
+          }, true);
+        });
+      }
+    });
+    dialog.addEventListener("close", () => { sort?.destroy(); void flush(); }, { once: true });
   }
-  handle.onpointerdown = event => {
-    if (event.pointerType === "mouse") return;
-    handle.setPointerCapture(event.pointerId);
-    drag = source;
+}
+
+const sortableMotion = {
+  animation: 180,
+  forceFallback: true,
+  fallbackOnBody: true,
+  fallbackTolerance: 4,
+  delay: 300,
+  delayOnTouchOnly: true,
+  touchStartThreshold: 8,
+  ghostClass: "board-sort-placeholder",
+  chosenClass: "board-sort-chosen",
+  fallbackClass: "board-sort-preview",
+};
+
+function boardSortable(list, options, drop) {
+  if (!canEdit() || !window.Sortable) return;
+  const sort = window.Sortable.create(list, {
+    ...sortableMotion,
+    onChoose: () => { drag = options.group; },
+    onUnchoose: () => { drag = null; },
+    onStart: () => { workspace.dataset.moving = options.group; },
+    onEnd: event => {
+      delete workspace.dataset.moving;
+      if (event.originalEvent?.type.endsWith("cancel")) {
+        queueMicrotask(render);
+        return;
+      }
+      const update = drop(event);
+      if (update) queueMicrotask(update);
+      else if (event.from !== event.to || event.oldDraggableIndex !== event.newDraggableIndex) queueMicrotask(render);
+    },
+    ...options
+  });
+  boardSortables.push(sort);
+}
+
+function releaseTarget(event) {
+  const pointer = event.originalEvent?.changedTouches?.[0] || event.originalEvent;
+  if (Number.isFinite(pointer?.clientX) && Number.isFinite(pointer?.clientY)) {
+    return document.elementFromPoint(pointer.clientX, pointer.clientY);
+  }
+}
+
+function cardDrop(event) {
+  const pointer = event.originalEvent?.changedTouches?.[0] || event.originalEvent;
+  const hit = pointer && document.elementFromPoint(pointer.clientX, pointer.clientY);
+  const heading = hit?.closest(".mobile-column-entry, .column-heading, .lane-heading");
+  const cell = hit?.closest(".cell");
+  if (Number.isFinite(pointer?.clientX) && !heading && !cell) return;
+  const source = event.from.boardPlacement;
+  const stack = cell?.querySelector(".card-stack") || event.to;
+  const destination = heading?.boardPlacement ? { ...source, ...heading.boardPlacement } : stack.boardPlacement;
+  if (!destination) return;
+  if (heading ? destination.column.id === source.column.id && destination.lane === source.lane
+              : event.from === stack && stack === event.to && event.oldDraggableIndex === event.newDraggableIndex) return;
+  const id = event.item.dataset.card;
+  let before;
+  if (!heading && stack === event.to) before = event.item.nextElementSibling?.dataset.card;
+  else if (!heading) {
+    const neighbor = hit?.closest(".card");
+    if (neighbor?.parentElement === stack) {
+      const bounds = neighbor.getBoundingClientRect();
+      before = (pointer.clientY < bounds.top + bounds.height / 2 ? neighbor : neighbor.nextElementSibling)?.dataset.card;
+    }
+  }
+  const boardId = board.id;
+  return async () => {
+    if (board?.id !== boardId) return;
+    const saved = await change(content => {
+      const card = content.cards.find(item => item.id === id);
+      if (!card) return false;
+      const { column, lane = card.lane } = destination;
+      if (!content.lanes.some(item => item.id === lane)) return false;
+      const currentColumn = content.columns.find(item => item.id === column.id);
+      if (!currentColumn) return false;
+      card.column = currentColumn.id;
+      card.lane = lane;
+      setCardDone(card, Boolean(currentColumn.completed));
+      content.cards.splice(content.cards.indexOf(card), 1);
+      const position = content.cards.findIndex(item => item.id === before);
+      content.cards.splice(position < 0 ? content.cards.length : position, 0, card);
+    });
+    if (!saved) render();
+    else if (heading?.classList.contains("mobile-column-entry") && board?.id === boardId &&
+             mobileView?.column === source.column.id) {
+      const card = board.content.cards.find(item => item.id === id);
+      const { column } = destination;
+      if (card?.column === column.id && !columnCollapsed(column)) {
+        mobileView = { board: boardId, column: column.id };
+        render();
+        cache();
+      }
+    }
   };
-  handle.onpointermove = event => {
-    if (drag !== source) return;
-    hovered?.classList.remove("over");
-    const node = document.elementFromPoint(event.clientX, event.clientY);
-    hovered = node?.closest(source.task ? ".sublist li, .card" : ".card, .cell, .mobile-column");
-    if (hovered?.boardDrop) hovered.classList.add("over");
-    const scroller = android ? node?.closest(".mobile-columns") : handle.closest(".scroller");
-    const bounds = scroller?.getBoundingClientRect();
-    if (bounds && event.clientX > bounds.right - 32) scroller.scrollLeft += 22;
-    if (bounds && event.clientX < bounds.left + 32) scroller.scrollLeft -= 22;
-    if (android && event.clientY > innerHeight - 38) window.scrollBy(0, 20);
+}
+
+function subtaskDrop(event) {
+  const hit = releaseTarget(event);
+  if (hit !== undefined && hit?.closest(".subtask-list") !== event.to) return;
+  if (event.from === event.to && event.oldDraggableIndex === event.newDraggableIndex) return;
+  const source = event.from.dataset.parentCard;
+  const destination = event.to.dataset.parentCard;
+  const id = event.item.dataset.task;
+  const before = event.item.nextElementSibling?.dataset.task;
+  const boardId = board.id;
+  return async () => {
+    if (board?.id !== boardId) return;
+    if (!await change(content => {
+      const origin = content.cards.find(item => item.id === source);
+      const target = content.cards.find(item => item.id === destination);
+      const index = origin?.subtasks.findIndex(item => item.id === id) ?? -1;
+      if (!target || index < 0 || (target !== origin && target.subtasks.length >= 200)) return false;
+      const [task] = origin.subtasks.splice(index, 1);
+      const position = target.subtasks.findIndex(item => item.id === before);
+      target.subtasks.splice(position < 0 ? target.subtasks.length : position, 0, task);
+    })) render();
   };
-  handle.onpointerup = () => {
-    if (drag === source && hovered?.boardDrop) move(hovered.boardDrop.destination, hovered.boardDrop.target);
-    clear();
+}
+
+function completionCheck(title, done, update) {
+  const check = input("", "", "checkbox");
+  check.className = "card-completion";
+  check.checked = Boolean(done);
+  check.disabled = !canEdit();
+  check.setAttribute("aria-label", title);
+  check.onchange = async () => {
+    const checked = check.checked;
+    check.checked = Boolean(done);
+    await change(content => update(content, checked));
   };
-  handle.onpointercancel = clear;
-  return handle;
+  return check;
 }
 
 function cardView(card) {
-  const item = element("article", "", card.done ? "card completed" : "card");
-  const title = button(card.title, () => { if (!dialog.open) openCard(card); }, "card-title");
+  const priority = card.priority || "normal";
+  const item = element("article", "", "card priority-" + priority + (card.done ? " completed" : ""));
+  item.dataset.card = card.id;
+  const face = element("div", "", "card-face");
   const heading = element("div", "", "card-heading");
+  const title = button(card.title, () => { if (!dialog.open) openCard(card); }, "card-title");
   heading.append(title);
-  if (canEdit() && !card.done) heading.append(touchHandle({ card: card.id }, "Перетащить карточку"));
-  item.append(heading);
-  if (!card.done && (card.assignee || card.due || card.subtasks.length)) {
-    const meta = element("div", "", "card-meta");
-    if (card.assignee) meta.append(element("span", card.assignee, "card-assignee"));
-    if (card.due) meta.append(element("span", new Date(card.due + "T12:00:00").toLocaleDateString("ru", { day: "numeric", month: "short" })));
-    if (card.subtasks.length) {
-      const progress = element("span", card.subtasks.filter(task => task.done).length + "/" + card.subtasks.length);
-      progress.setAttribute("aria-label", "Выполнено подзадач " + progress.textContent);
-      meta.append(progress);
-    }
-    item.append(meta);
+  face.append(heading);
+  const meta = element("div", "", "card-meta");
+  if (card.description?.trim()) {
+    const description = element("span", "", "card-description-icon");
+    description.setAttribute("role", "img");
+    description.setAttribute("aria-label", "Есть описание");
+    description.title = "Есть описание";
+    description.append(lineIcon("M6 3h8l4 4v14H6z M14 3v5h4 M9 11h.2 M9 14h.2 M9 17h.2 M12 11h3 M12 14h3 M12 17h3"));
+    meta.append(description);
   }
-  if (card.subtasks.length && !card.done) {
-    const list = element("ul", "", "sublist");
-    for (const task of card.subtasks) {
-      const row = element("li");
-      const check = input("", "", "checkbox");
-      check.checked = task.done;
-      check.disabled = !canEdit();
-      check.setAttribute("aria-label", task.title);
-      check.onchange = async () => {
-        const checked = check.checked;
-        check.checked = task.done;
-        await change(next => { next.cards.find(entry => entry.id === card.id).subtasks
-          .find(entry => entry.id === task.id).done = checked; });
-      };
-      row.append(check, element("span", task.title, task.done ? "checked" : ""));
-      if (canEdit() && !card.done) {
-        draggable(row, { card: card.id, task: task.id });
-        dropzone(row, { ...card, task: task.id }, card);
-        row.append(touchHandle({ card: card.id, task: task.id }, "Перетащить подзадачу"));
-      }
-      list.append(row);
-    }
-    const checklist = element("details", "", "card-checklist");
-    checklist.append(element("summary", "Подзадачи"), list);
-    item.append(checklist);
+  if (priority !== "normal" && priorities[priority]) {
+    const [priorityText, priorityName] = priorities[priority];
+    const indicator = element("span", priorityText, "priority-indicator");
+    indicator.setAttribute("aria-label", "Приоритет: " + priorityName.toLowerCase());
+    indicator.title = priorityName + " приоритет";
+    meta.append(indicator);
   }
-  if (canEdit()) {
-    if (!card.done) {
-      draggable(item, { card: card.id });
-      dropzone(item, card, card);
-    }
-    let timer;
-    let start;
-    const stop = () => clearTimeout(timer);
-    title.onpointerdown = event => {
-      if (event.pointerType === "mouse") return;
-      start = [event.clientX, event.clientY];
-      timer = setTimeout(() => openCard(card, true), 550);
-    };
-    title.onpointermove = event => {
-      if (start && Math.hypot(event.clientX - start[0], event.clientY - start[1]) > 8) stop();
-    };
-    title.onpointerup = title.onpointercancel = title.onpointerleave = stop;
-    title.oncontextmenu = event => { event.preventDefault(); stop(); openCard(card, true); };
+  for (const name of cardAssignees(card)) meta.append(assigneeTag(name));
+  if (card.due) meta.append(element("span", new Date(card.due + "T12:00:00").toLocaleDateString("ru", { day: "numeric", month: "short" })));
+  if (meta.childElementCount) face.append(meta);
+  const list = element("ul", "", "subtask-list");
+  list.dataset.parentCard = card.id;
+  for (const task of card.subtasks) {
+    const row = element("li", "", task.done ? "subtask-card completed" : "subtask-card");
+    row.dataset.task = task.id;
+    row.append(completionCheck("Выполнена: " + task.title, task.done, (content, checked) => {
+      const current = content.cards.find(entry => entry.id === card.id)?.subtasks.find(entry => entry.id === task.id);
+      if (!current) return false;
+      current.done = checked;
+    }), button(task.title, () => { if (!dialog.open) openCard(card, task.id); }, "card-title"));
+    list.append(row);
   }
+  item.append(face, list);
+  boardSortable(list, {
+    group: "subtasks",
+    draggable: ">.subtask-card",
+    filter: "input",
+    preventOnFilter: false
+  }, subtaskDrop);
   return item;
 }
+
 function renderNavigation() {
   sidebar.hidden = !session;
   const focused = boardList.contains(document.activeElement) ? document.activeElement.href : null;
@@ -655,13 +1111,14 @@ function renderNavigation() {
     const link = element("a", item.title, "board-link");
     link.href = "/?board=" + encodeURIComponent(item.id);
     if (item.id === board?.id) link.setAttribute("aria-current", "page");
-    link.onclick = event => {
+    link.onclick = async event => {
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       if (item.id === board?.id) { closeNavigation(); return; }
       if (offline) { closeNavigation(); notice("Эту доску можно открыть после подключения."); return; }
-      if (saving) return;
       closeNavigation();
+      while (syncing) await syncing.catch(report);
+      if (!session) return;
       sync(item.id).then(() => {
         if (board?.id === item.id) history.replaceState(null, "", link.href);
       }).catch(report);
@@ -670,8 +1127,9 @@ function renderNavigation() {
     if (link.href === focused) link.focus({ preventScroll: true });
   }
   find("#new-board").disabled = offline;
-  find("#profile-name").textContent = session.name;
-  find("#profile-initial").textContent = Array.from(session.name)[0]?.toUpperCase() || "";
+  const profileName = session.displayName || session.name;
+  find("#profile-name").textContent = profileName;
+  find("#profile-initial").textContent = Array.from(profileName)[0]?.toUpperCase() || "";
   profile.setAttribute("aria-label", "Профиль: " + session.name);
   find("#account-settings").disabled = offline;
   find("#administration").hidden = !session.admin;
@@ -691,56 +1149,390 @@ function drawerButton() {
   return trigger;
 }
 
-function configureGroup(key, group) {
-  const label = key === "columns" ? "столбец " : "дорожку ";
-  const action = button("⋯", () => editGroup(key, group.id), "icon-button group-action");
-  action.setAttribute("aria-label", "Настроить " + label + group.title);
-  return action;
-}
-
 function laneSeparator(lane) {
   const row = element("div", "", "lane-heading");
+  row.boardPlacement = { lane: lane.id };
   const caption = element("div", "", "lane-caption");
-  caption.append(element("h2", lane.title));
-  if (canEdit()) caption.append(configureGroup("lanes", lane));
+  if (lane.title?.trim()) caption.append(element("h2", lane.title));
+  if (canEdit()) {
+    row.classList.add("editable-lane");
+    row.oncontextmenu = event => {
+      event.preventDefault();
+      openGroupMenu("lanes", lane, event.target, event);
+    };
+    caption.append(groupMenuButton("lanes", lane));
+  }
   row.append(caption);
   return row;
 }
 
+function inlineCreator(text, label, position, save, className) {
+  function editor(draft) {
+    const title = input("", draft.title);
+    if (position.kind === "lane") title.removeAttribute("maxlength");
+    title.className = "inline-title";
+    title.placeholder = label;
+    title.setAttribute("aria-label", label);
+    draft.control = title;
+    title.oninput = () => { draft.title = title.value; };
+    const finish = async cancelled => {
+      if (creationDraft !== draft || draft.control !== title) return;
+      const name = title.value.trim();
+      creationDraft = null;
+      title.replaceWith(add);
+      if (cancelled || !name || board?.id !== draft.board) {
+        if (cancelled) add.focus();
+        return;
+      }
+      if (!await save(name, add) && add.isConnected && !creationDraft && canEdit()) {
+        creationDraft = draft;
+        add.replaceWith(title);
+      }
+    };
+    title.onblur = () => finish(false);
+    title.onkeydown = event => {
+      if (event.isComposing || (event.key !== "Enter" && event.key !== "Escape")) return;
+      event.preventDefault();
+      if (event.key === "Escape") event.stopPropagation();
+      finish(event.key === "Escape");
+    };
+    return title;
+  }
+  const add = button(text, () => {
+    creationDraft = { board: board.id, ...position, title: "" };
+    const title = editor(creationDraft);
+    add.replaceWith(title);
+    title.focus();
+  }, className + " add-action");
+  const active = creationDraft?.board === board.id &&
+    Object.keys(position).every(key => position[key] === creationDraft[key]);
+  return active ? editor(creationDraft) : add;
+}
+
+function laneFooter(columns, rows) {
+  const footer = element("div", "", "lane-footer");
+  footer.append(inlineCreator("＋ Лайн", "Название лайна", { kind: "lane" }, name => {
+    const lane = { id: crypto.randomUUID(), title: name };
+    return change(next => {
+      if (next.lanes.length >= 1000) return false;
+      next.lanes.push(lane);
+    }, () => {
+      if (!footer.isConnected) return render();
+      rows.append(laneRow(columns, lane, board.content.cards, true));
+    });
+  }, "add-lane"));
+  return footer;
+}
+
 function boardCell(column, lane, entries) {
-  const cell = element("section", "", "cell");
-  cell.setAttribute("aria-label", lane.title + " · " + column.title);
-  const own = entries.filter(item => item.column === column.id && item.lane === lane.id);
-  for (const card of own.filter(item => !item.done)) cell.append(cardView(card));
-  if (showDone) {
-    const completed = own.filter(item => item.done).sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
-    for (const card of completed) cell.append(cardView(card));
+  const compact = columnCollapsed(column);
+  const cell = element("section", "", compact ? "cell completed-compact" : "cell");
+  cell.setAttribute("aria-label", lane.title?.trim() ? lane.title + " · " + column.title : column.title);
+  const stack = element("div", "", "card-stack");
+  stack.boardPlacement = { column, lane: lane.id };
+  for (const card of entries) {
+    if (card.lane === lane.id && card.column === column.id) {
+      if (compact) {
+        const preview = element("div", "", "completed-preview-group");
+        preview.setAttribute("aria-hidden", "true");
+        preview.append(element("div", card.title, "completed-preview"));
+        for (const task of card.subtasks) {
+          preview.append(element("div", task.title, "completed-preview completed-subtask-preview"));
+        }
+        stack.append(preview);
+      } else stack.append(cardView(card));
+    }
   }
-  if (canEdit()) {
-    cell.append(button("＋ Карточка", () => ask("Новая карточка", "", name => change(next => {
-      next.cards.push(makeCard(column.id, lane.id, name));
-    }))));
-    dropzone(cell, { column: column.id, lane: lane.id });
+  if (canEdit() && !compact) {
+    stack.append(inlineCreator("＋ Карточка", "Название карточки", {
+      kind: "card", column: column.id, lane: lane.id
+    }, (name, add) => {
+      const card = makeCard(column.id, lane.id, name);
+      setCardDone(card, Boolean(column.completed));
+      return change(next => {
+        if (!next.columns.some(item => item.id === column.id) || !next.lanes.some(item => item.id === lane.id)) return false;
+        next.cards.push(card);
+      }, () => {
+        if (add.isConnected) add.before(cardView(card));
+        else render();
+      });
+    }, "add-card"));
   }
+  cell.append(stack);
+  if (compact) cell.onclick = () => toggleCompleted(column);
+  boardSortable(stack, {
+    group: "cards",
+    draggable: ">.card",
+    filter: ".subtask-card, .add-card, .inline-title",
+    preventOnFilter: false
+  }, cardDrop);
   return cell;
+}
+
+function laneRow(columns, lane, cards, showHeading) {
+  const row = element("div", "", "board-lane");
+  row.style.gridTemplateColumns = android ? "minmax(0, 1fr)" : columnTracks(columns);
+  row.dataset.orderId = lane.id;
+  if (showHeading) row.append(laneSeparator(lane));
+  for (const column of columns) row.append(boardCell(column, lane, cards));
+  return row;
+}
+
+function renderLanes(columns, lanes, cards) {
+  const rows = element("div", "", "board-lanes");
+  for (const lane of lanes) {
+    rows.append(laneRow(columns, lane, cards, canEdit() || lanes.length > 1 || lane.title?.trim()));
+  }
+  sortableGroups(rows, "lanes", {
+    draggable: ">.board-lane",
+    handle: ".lane-heading",
+    filter: ".board-group-menu-button",
+    preventOnFilter: false,
+    direction: "vertical"
+  });
+  return rows;
+}
+
+function columnTracks(columns) {
+  return columns.map(column => columnCollapsed(column) ? "2.65rem" : "minmax(15rem, 1fr)").join(" ");
 }
 
 function renderTable(columns, lanes, cards) {
   const scroller = element("div", "", "scroller");
+  scroller.tabIndex = 0;
+  scroller.setAttribute("role", "region");
+  scroller.setAttribute("aria-label", "Прокручиваемая доска");
   const grid = element("div", "", "grid");
-  grid.style.gridTemplateColumns = "repeat(" + columns.length + ", minmax(13rem, 1fr))";
+  const tracks = columnTracks(columns);
+  const addControl = canEdit() && addColumnButton();
+  const narrowCount = columns.filter(columnCollapsed).length;
+  grid.style.minWidth = ((columns.length - narrowCount) * 15 + narrowCount * 2.65 + (addControl ? 2.5 : 0)) + "rem";
+  grid.style.gridTemplateColumns = tracks;
+  const headings = element("div", "", "column-headings");
+  headings.style.gridTemplateColumns = tracks + (addControl ? " 2.5rem" : "");
   for (const column of columns) {
     const heading = element("div", "", "column-heading");
-    heading.append(element("h2", column.title));
-    if (canEdit()) heading.append(configureGroup("columns", column));
-    grid.append(heading);
+    heading.boardPlacement = { column };
+    initializeColumnHeading(heading, column);
+    if (column.completed) {
+      const toggle = button("", event => { event.stopPropagation(); toggleCompleted(column); }, "completed-toggle");
+      labelCompletedToggle(toggle, column);
+      heading.append(toggle);
+      if (columnCollapsed(column)) heading.onclick = () => toggleCompleted(column);
+    } else heading.append(element("h2", column.title));
+    if (canEdit() && !columnCollapsed(column)) {
+      const tools = element("div", "", "column-tools");
+      tools.append(groupMenuButton("columns", column));
+      heading.append(tools);
+    }
+    headings.append(heading);
   }
-  for (const lane of lanes) {
-    grid.append(laneSeparator(lane));
-    for (const column of columns) grid.append(boardCell(column, lane, cards));
-  }
+  if (addControl) headings.append(addControl);
+  sortableColumns(headings);
+  const rows = renderLanes(columns, lanes, cards);
+  if (addControl) rows.classList.add("with-column-add");
+  grid.append(headings, rows);
+  if (canEdit()) grid.append(laneFooter(columns, rows));
   scroller.append(grid);
   return scroller;
+}
+
+function initializeColumnHeading(heading, column) {
+  heading.classList.add("manual-column");
+  heading.dataset.orderId = column.id;
+  if (!canEdit()) return;
+  heading.classList.add("editable-column");
+  if (columnCollapsed(column)) return;
+  heading.oncontextmenu = event => {
+    event.preventDefault();
+    openGroupMenu("columns", column, event.target, event);
+  };
+}
+
+function groupMenuButton(key, group) {
+  const control = button("⋯", () => openGroupMenu(key, group, control), "icon-button board-group-menu-button");
+  const label = key === "lanes" ? "Меню лайна" : "Меню столбца";
+  control.setAttribute("aria-label", group.title ? label + " «" + group.title + "»" : label);
+  control.setAttribute("aria-haspopup", "dialog");
+  const [backward, forward] = key === "lanes" ? ["ArrowUp", "ArrowDown"] : ["ArrowLeft", "ArrowRight"];
+  control.setAttribute("aria-keyshortcuts", backward + " " + forward);
+  control.onkeydown = async event => {
+    if (event.key !== backward && event.key !== forward) return;
+    event.preventDefault();
+    const direction = event.key === backward ? -1 : 1;
+    if (!await change(next => {
+      const from = next[key].findIndex(item => item.id === group.id);
+      const to = from + direction;
+      if (from < 0 || to < 0 || to >= next[key].length) return false;
+      [next[key][from], next[key][to]] = [next[key][to], next[key][from]];
+    })) return;
+    const selector = android && key === "columns"
+      ? ".mobile-strip > .board-group-menu-button"
+      : (key === "lanes" ? ".board-lane" : ".column-heading") +
+        '[data-order-id="' + CSS.escape(group.id) + '"] .board-group-menu-button';
+    find(selector)?.focus({ preventScroll: true });
+  };
+  return control;
+}
+
+function addColumn(after) {
+  const boardId = board.id;
+  ask("Новый столбец", "", title => {
+    if (board?.id !== boardId || !canEdit()) return;
+    return change(next => {
+      const index = after ? next.columns.findIndex(column => column.id === after) : next.columns.length - 1;
+      if (next.columns.length >= 1000 || (after && index < 0)) return false;
+      next.columns.splice(index + 1, 0, { id: crypto.randomUUID(), title });
+    });
+  });
+}
+
+function addColumnButton() {
+  const control = button("＋", () => addColumn(), "icon-button column-add add-action");
+  control.setAttribute("aria-label", "Добавить столбец");
+  control.title = "Добавить столбец";
+  control.disabled = board.content.columns.length >= 1000;
+  return control;
+}
+
+function openGroupMenu(key, group, anchor, pointer) {
+  if (!canEdit()) return;
+  const id = board.id;
+  find(".column-menu")?.remove();
+  const menu = element("div", "", "column-menu");
+  menu.setAttribute("popover", "auto");
+  menu.setAttribute("role", "dialog");
+  const lane = key === "lanes";
+  const itemName = lane ? "лайн" : "столбец";
+  const placement = lane ? "lane" : "column";
+  menu.setAttribute("aria-label", lane ? "Меню лайна" : "Меню столбца");
+  const changeGroup = update => board?.id === id && change(update);
+  const editName = (heading, previous, submit) => {
+    if (!lane) return ask(heading, previous, submit);
+    const name = input("title", previous);
+    name.removeAttribute("maxlength");
+    name.autofocus = true;
+    modal(heading, [field("Название (необязательно)", name)], data => submit(data.title.trim()));
+  };
+  const addAction = (label, action, className = "") => {
+    const control = button(label, () => {
+      menu.hidePopover();
+      if (board?.id === id && canEdit()) action();
+    }, className);
+    menu.append(control);
+    return control;
+  };
+  addAction("Переименовать", () => editName("Переименовать " + itemName, group.title, title => changeGroup(next => {
+    const current = next[key].find(item => item.id === group.id);
+    if (!current) return false;
+    current.title = title;
+  })));
+  if (!lane) {
+    addAction(group.completed ? "Снять отметку «Выполнено»" : "Пометить как выполненный", () => changeGroup(next => {
+      const current = next.columns.find(item => item.id === group.id);
+      if (!current) return false;
+      current.completed = !group.completed;
+      for (const card of next.cards) if (card.column === current.id) setCardDone(card, current.completed);
+    }));
+    if (group.completed) addAction("Очистить столбец", async () => {
+      if (!confirm("Безвозвратно удалить все карточки из столбца «" + group.title + "»?")) return;
+      while (syncing) await syncing.catch(report);
+      if (offline || readDraft()?.id === id) { notice("Дождись сохранения изменений перед очисткой."); return; }
+      changeGroup(next => {
+        if (!next.columns.some(column => column.id === group.id && column.completed)) return false;
+        next.cards = next.cards.filter(card => card.column !== group.id);
+      });
+    }, "danger").disabled = !board.content.cards.some(card => card.column === group.id);
+  }
+  if (lane) addAction("Добавить новый лайн", () => editName("Новый лайн", "", title => changeGroup(next => {
+    if (next[key].length >= 1000) return false;
+    next[key].push({ id: crypto.randomUUID(), title });
+  }))).disabled = board.content[key].length >= 1000;
+  else addAction("Добавить новый столбец", () => addColumn(group.id)).disabled = board.content.columns.length >= 1000;
+  addAction("Удалить " + itemName, () => {
+    const lastColumn = !lane && board.content.columns.length === 1;
+    const erase = lastColumn && board.content.cards.some(card => card.column === group.id);
+    if (erase && !confirm("Удалить последний столбец и безвозвратно удалить все его карточки?")) return;
+    if (!lastColumn && !confirm("Удалить " + itemName + (group.title ? " «" + group.title + "»" : "") + "?")) return;
+    changeGroup(next => {
+      const index = next[key].findIndex(item => item.id === group.id);
+      if (index < 0 || (lane && next.lanes.length <= 1)) return false;
+      if (!lane && next.columns.length === 1) {
+        if (!lastColumn || (!erase && next.cards.some(card => card.column === group.id))) return false;
+        next.cards = next.cards.filter(card => card.column !== group.id);
+      }
+      next[key].splice(index, 1);
+      const fallback = next[key][lane ? 0 : Math.max(0, index - 1)];
+      if (!fallback) return;
+      for (const card of next.cards) {
+        if (card[placement] !== group.id) continue;
+        card[placement] = fallback.id;
+        if (!lane) setCardDone(card, Boolean(fallback.completed));
+      }
+    });
+  }, "danger").disabled = lane && board.content.lanes.length <= 1;
+  menu.addEventListener("toggle", event => { if (event.newState === "closed") menu.remove(); });
+  document.body.append(menu);
+  menu.showPopover();
+  const bounds = anchor.getBoundingClientRect();
+  menu.style.left = Math.max(4, Math.min(pointer?.clientX || bounds.left, innerWidth - menu.offsetWidth - 4)) + "px";
+  menu.style.top = Math.max(4, Math.min(pointer?.clientY || bounds.bottom, innerHeight - menu.offsetHeight - 4)) + "px";
+  menu.querySelector("button")?.focus({ preventScroll: true });
+}
+
+function sortableColumns(headings) {
+  sortableGroups(headings, "columns", {
+    draggable: ">.manual-column",
+    filter: ".board-group-menu-button",
+    preventOnFilter: false,
+    direction: "horizontal"
+  });
+}
+
+function sortableGroups(list, key, options) {
+  boardSortable(list, { group: "board-" + key, ...options }, event => {
+    const hit = releaseTarget(event);
+    if ((hit !== undefined && !list.contains(hit)) || event.oldDraggableIndex === event.newDraggableIndex) return;
+    const id = event.item.dataset.orderId;
+    const before = event.item.nextElementSibling?.dataset.orderId;
+    const boardId = board.id;
+    return async () => {
+      if (board?.id !== boardId) return;
+      if (!await change(next => {
+        const index = next[key].findIndex(item => item.id === id);
+        if (index < 0) return false;
+        const [group] = next[key].splice(index, 1);
+        const target = next[key].findIndex(item => item.id === before);
+        next[key].splice(target < 0 ? next[key].length : target, 0, group);
+      })) render();
+    };
+  });
+}
+
+function columnCollapsed(column) {
+  return Boolean(column.completed && !expandedColumns.includes(board.id + "/" + column.id));
+}
+
+function labelCompletedToggle(control, column) {
+  const expanded = !columnCollapsed(column);
+  const icon = element("span", "✓", "completed-icon");
+  icon.setAttribute("aria-hidden", "true");
+  control.replaceChildren(icon);
+  if (expanded) control.append(document.createTextNode(column.title));
+  const label = (expanded ? "Свернуть" : "Развернуть") + " столбец «" + column.title + "»";
+  control.setAttribute("aria-label", label);
+  control.setAttribute("aria-expanded", String(expanded));
+  control.title = label;
+}
+
+function toggleCompleted(column) {
+  const key = board.id + "/" + column.id;
+  if (columnCollapsed(column)) {
+    expandedColumns.push(key);
+    if (android) mobileView = { board: board.id, column: column.id };
+  } else expandedColumns = expandedColumns.filter(item => item !== key);
+  render();
+  cache();
 }
 
 function renderAndroid(columns, lanes, cards) {
@@ -748,24 +1540,42 @@ function renderAndroid(columns, lanes, cards) {
   const strip = element("div", "", "mobile-strip");
   const tabs = element("nav", "", "mobile-columns");
   tabs.setAttribute("aria-label", "Столбцы доски");
-  const selected = columns.find(column => mobileView?.board === board.id && column.id === mobileView.column) || columns[0];
-  mobileView = { board: board.id, column: selected.id };
+  const selected = columns.find(column => mobileView?.board === board.id && column.id === mobileView.column &&
+    !columnCollapsed(column)) || columns.find(column => !columnCollapsed(column));
+  mobileView = { board: board.id, column: selected?.id };
   for (const column of columns) {
+    const entry = element("div", "", "mobile-column-entry");
+    entry.boardPlacement = { column };
+    initializeColumnHeading(entry, column);
     const tab = button(column.title, () => {
-      if (column.id === selected.id) return;
+      if (column.completed && (columnCollapsed(column) || column.id === selected?.id)) return toggleCompleted(column);
+      if (column.id === selected?.id) return;
       mobileView = { board: board.id, column: column.id };
       cache();
       render();
       find('.mobile-column[aria-pressed="true"]')?.focus({ preventScroll: true });
     }, "mobile-column");
-    tab.setAttribute("aria-pressed", String(column.id === selected.id));
-    if (canEdit()) dropzone(tab, { column: column.id });
-    tabs.append(tab);
+    if (column.completed) {
+      tab.classList.add("completed-toggle");
+      labelCompletedToggle(tab, column);
+      if (!columnCollapsed(column) && column.id !== selected?.id) {
+        tab.setAttribute("aria-label", column.title);
+        tab.title = column.title;
+      }
+    }
+    tab.setAttribute("aria-pressed", String(column.id === selected?.id));
+    entry.append(tab);
+    tabs.append(entry);
   }
+  if (canEdit()) tabs.append(addColumnButton());
+  sortableColumns(tabs);
   strip.append(tabs);
-  if (canEdit()) strip.append(configureGroup("columns", selected));
+  if (canEdit() && selected) strip.append(groupMenuButton("columns", selected));
   view.append(strip);
-  for (const lane of lanes) view.append(laneSeparator(lane), boardCell(selected, lane, cards));
+  const visible = selected ? [selected] : [];
+  const rows = renderLanes(visible, lanes, cards);
+  view.append(rows);
+  if (canEdit()) view.append(laneFooter(visible, rows));
   requestAnimationFrame(() => {
     const active = tabs.querySelector('[aria-pressed="true"]');
     if (active && active.offsetLeft + active.offsetWidth > tabs.clientWidth) {
@@ -776,26 +1586,73 @@ function renderAndroid(columns, lanes, cards) {
 }
 
 function render() {
+  const draftFocused = creationDraft?.control === document.activeElement;
+  const caret = draftFocused ? [creationDraft.control.selectionStart, creationDraft.control.selectionEnd] : null;
+  drag = null;
+  find(".column-menu")?.remove();
+  for (const sort of boardSortables.splice(0)) sort.destroy();
+  delete workspace.dataset.moving;
   login.hidden = !!session;
   workspace.hidden = !session;
   renderNavigation();
   if (!session) return;
   const toolbar = element("div", "", "toolbar");
-  if (android) toolbar.append(drawerButton());
-  toolbar.append(element("h1", board?.content.title || "Доски"));
+  if (useDrawer()) toolbar.append(drawerButton());
+  const heading = element("h1");
+  if (canEdit()) {
+    const snapshot = board;
+    heading.append(button(board.content.title, () => renameBoard(snapshot), "board-title"));
+  } else heading.textContent = board?.content.title || "Доски";
+  toolbar.append(heading);
   if (!board) {
     workspace.replaceChildren(toolbar, element("p", "Создай доску или попроси владельца открыть доступ.", "empty-board"));
     return;
   }
-  const settings = button("⚙", boardMenu, "icon-button board-settings");
-  settings.setAttribute("aria-label", "Меню доски");
-  toolbar.append(settings);
+  if (!offline || board.role === "owner" || (draftBlocked && readDraft())) {
+    const settings = button("", boardMenu, "icon-button board-settings");
+    settings.setAttribute("aria-label", "Меню доски");
+    settings.append(lineIcon("M10 2h4l.8 3 2 .9 2.7-1.3 2 3.5-2 2.2v2.4l2 2.2-2 3.5-2.7-1.3-2 .9-.8 3h-4l-.8-3-2-.9-2.7 1.3-2-3.5 2-2.2v-2.4l-2-2.2 2-3.5 2.7 1.3 2-.9z M15 11.5a3 3 0 1 1-6 0 3 3 0 1 1 6 0"));
+    toolbar.append(settings);
+  }
   const { columns, lanes, cards } = board.content;
-  const previousScroll = workspace.querySelector(".scroller")?.scrollLeft || 0;
+  const description = board.content.description?.trim();
+  const descriptionText = description ? element("p", description, "board-description") : null;
+  if (!columns.length) {
+    workspace.replaceChildren(toolbar);
+    if (descriptionText) workspace.append(descriptionText);
+    if (canEdit()) workspace.append(addColumnButton());
+    return;
+  }
+  const previous = workspace.querySelector(".scroller");
+  const previousLeft = previous?.scrollLeft || 0;
+  const previousTop = previous?.scrollTop || 0;
   const content = android ? renderAndroid(columns, lanes, cards) : renderTable(columns, lanes, cards);
+  if (descriptionText) content.prepend(descriptionText);
   workspace.replaceChildren(toolbar, content);
-  if (!android) content.scrollLeft = previousScroll;
+  if (previous && !android) content.scrollTo(previousLeft, previousTop);
+  if (creationDraft) {
+    if (!creationDraft.control.isConnected) creationDraft = null;
+    else if (draftFocused) {
+      creationDraft.control.focus({ preventScroll: true });
+      creationDraft.control.setSelectionRange(...caret);
+    }
+  }
 }
+
+narrowScreen.addEventListener("change", () => { placeSidebar(); render(); });
+function outsideCardDialog(event) {
+  if (event.target !== dialog || !dialog.firstElementChild?.classList.contains("card-dialog")) return false;
+  const bounds = dialog.getBoundingClientRect();
+  return event.clientX < bounds.left || event.clientX > bounds.right ||
+    event.clientY < bounds.top || event.clientY > bounds.bottom;
+}
+
+let cardBackdropDown = false;
+dialog.addEventListener("pointerdown", event => { cardBackdropDown = outsideCardDialog(event); });
+dialog.addEventListener("click", event => {
+  if (cardBackdropDown && outsideCardDialog(event)) dialog.close();
+  cardBackdropDown = false;
+});
 
 find("#close-drawer").onclick = closeNavigation;
 drawer.addEventListener("click", event => { if (event.target === drawer) closeNavigation(); });
@@ -828,16 +1685,20 @@ find("#account-settings").onclick = () => { closeNavigation(); accountSettings()
 find("#administration").onclick = () => { closeNavigation(); adminUsers(); };
 find("#logout").onclick = () => { closeNavigation(); logout(); };
 find("#new-board").onclick = () => {
-  if (saving) return;
   closeNavigation();
   ask("Новая доска", "", async title => {
     try {
       const result = await api("boards", "POST", { title });
+      while (syncing) await syncing.catch(report);
       await sync(result.id);
       if (board?.id === result.id) history.replaceState(null, "", "/?board=" + encodeURIComponent(result.id));
       return true;
     } catch (error) { report(error); return false; }
   });
+  dialog.addEventListener("close", () => {
+    if (dialog.open) return;
+    find("#new-board").blur();
+  }, { once: true });
 };
 login.onsubmit = async event => {
   event.preventDefault();
@@ -848,6 +1709,7 @@ login.onsubmit = async event => {
     await api("login", "POST", Object.fromEntries(new FormData(login)));
     login.reset();
     await sync(new URLSearchParams(location.search).get("board"));
+    await joinInvitation();
     if (android) location.reload();
   } catch (error) { report(error); }
   finally { submit.disabled = false; }
@@ -856,7 +1718,8 @@ login.onsubmit = async event => {
 try {
   const saved = JSON.parse(localStorage.getItem(cacheKey));
   if (saved?.session) {
-    ({ session, board, mobileView = null } = saved);
+    ({ session, board, mobileView = null, expandedColumns = [] } = saved);
+    if (saved.showDone && board) expandedColumns.push(board.id + "/__completed__");
     offlineReady = !!session.accountId;
     const pending = readDraft();
     if (board && pending?.id === board.id) board.content = pending.content;
@@ -866,6 +1729,47 @@ render();
 if (session) notice("Последняя сохранённая доска. Проверяем подключение…");
 const startupUrl = new URL(location.href);
 const ssoOutcome = startupUrl.searchParams.get("sso");
+let pendingInvite;
+let joiningInvite = false;
+try { pendingInvite = sessionStorage.getItem(inviteKey); } catch {}
+
+function captureInvite() {
+  const url = new URL(location.href);
+  const invite = new URLSearchParams(url.hash.slice(1)).get("invite");
+  if (!invite) return false;
+  pendingInvite = invite;
+  try { sessionStorage.setItem(inviteKey, invite); } catch {}
+  url.hash = "";
+  history.replaceState(null, "", url);
+  return true;
+}
+captureInvite();
+window.addEventListener("hashchange", () => { if (captureInvite()) void joinInvitation(); });
+
+async function joinInvitation() {
+  if (!pendingInvite || !session || joiningInvite) return;
+  const token = pendingInvite;
+  joiningInvite = true;
+  try {
+    const result = await api("invites/join", "POST", { token });
+    history.replaceState(null, "", "/?board=" + encodeURIComponent(result.id));
+    while (syncing) await syncing.catch(report);
+    await sync(result.id);
+    if (pendingInvite === token) {
+      pendingInvite = null;
+      try { sessionStorage.removeItem(inviteKey); } catch {}
+    }
+  } catch (error) {
+    if ((error.status === 400 || error.status === 404) && pendingInvite === token) {
+      pendingInvite = null;
+      try { sessionStorage.removeItem(inviteKey); } catch {}
+    }
+    report(error);
+  } finally {
+    joiningInvite = false;
+    if (pendingInvite && pendingInvite !== token) void joinInvitation();
+  }
+}
 const ssoConfig = api("sso").then(result => {
   ssoOnly = result.required === true;
   ssoAvailable = !android && !ssoOnly && result.enabled === true;
@@ -879,8 +1783,9 @@ const ssoConfig = api("sso").then(result => {
 }).catch(error => { if (!session) report(error); });
 let requestedBoard = startupUrl.searchParams.get("board");
 try { requestedBoard ||= sessionStorage.getItem(returnBoardKey); } catch {}
-sync(requestedBoard || board?.id).then(() => {
+sync(requestedBoard || board?.id).then(async () => {
   try { sessionStorage.removeItem(returnBoardKey); } catch {}
+  await joinInvitation();
 }).catch(async error => {
   if (error.status !== 401) return report(error);
   signedOut();
@@ -892,14 +1797,18 @@ sync(requestedBoard || board?.id).then(() => {
   if (ssoOnly && !android && !ssoOutcome) location.replace("/sso/login");
 }).finally(() => {
   if (!ssoOutcome) return;
-  startupUrl.searchParams.delete("sso");
-  history.replaceState(null, "", startupUrl);
+  const url = new URL(location.href);
+  url.searchParams.delete("sso");
+  history.replaceState(null, "", url);
   if (ssoOutcome !== "android") notice(ssoOutcome === "linked" ? "Аккаунт Endls привязан." : "Вход через Endls не завершён. Попробуй ещё раз.");
 });
-function retryDraft() {
-  if (session && !saving && readDraft() && !draftBlocked) sync().catch(report);
+function pollBoard() {
+  if (session && !syncing && !drag && !signingOut && !document.hidden) sync().catch(error => {
+    if (!offline || error.status === 401) report(error);
+  });
 }
-window.addEventListener("online", () => { if (session) sync().catch(report); });
-window.addEventListener("focus", retryDraft);
-setInterval(retryDraft, 15000);
+window.addEventListener("online", pollBoard);
+window.addEventListener("focus", pollBoard);
+document.addEventListener("visibilitychange", pollBoard);
+setInterval(pollBoard, 1500);
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});

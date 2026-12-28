@@ -13,6 +13,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from deploy.directory import DirectoryUnavailable, EndlsDirectory
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("BOARD_DATA", ROOT / "data"))
@@ -45,6 +46,7 @@ def initialize():
             CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, name TEXT, expires INTEGER);
             CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, owner TEXT, revision INTEGER, content TEXT);
             CREATE TABLE IF NOT EXISTS members (board TEXT, name TEXT, role TEXT, PRIMARY KEY(board,name));
+            CREATE TABLE IF NOT EXISTS board_invites (digest TEXT PRIMARY KEY, board TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS oidc_accounts (
                 issuer TEXT NOT NULL, subject TEXT NOT NULL, account_id TEXT NOT NULL UNIQUE,
                 PRIMARY KEY (issuer, subject)
@@ -58,12 +60,20 @@ def initialize():
         """)
         db.execute("BEGIN IMMEDIATE")
         columns = {column["name"] for column in db.execute("PRAGMA table_info(users)")}
+        if "display_name" not in columns:
+            db.execute("ALTER TABLE users ADD COLUMN display_name TEXT")
         if "admin" not in columns:
             db.execute("ALTER TABLE users ADD COLUMN admin INTEGER NOT NULL DEFAULT 0")
             db.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
             db.execute("ALTER TABLE users ADD COLUMN account_id TEXT")
             db.execute("UPDATE users SET account_id=lower(hex(randomblob(16)))")
             db.execute("UPDATE users SET admin=1 WHERE name=(SELECT name FROM users ORDER BY name!='owner', rowid LIMIT 1)")
+        for row in db.execute("SELECT id,revision,content FROM boards").fetchall():
+            content = json.loads(row["content"])
+            if "columns" in content and not content.get("columnVersion"):
+                migrate_columns(content)
+                content["legacyRevision"] = row["revision"]
+                db.execute("UPDATE boards SET content=?,revision=revision+1 WHERE id=?", (json.dumps(content), row["id"]))
 
 
 def credentials(password):
@@ -84,11 +94,15 @@ def user_exists(db, name):
 
 
 def sso_user(db, identity, login, allow_new):
+    display_name = login.strip() if isinstance(login, str) and 0 < len(login.strip()) <= 255 else None
     user = db.execute("""
         SELECT u.name,u.account_id,u.active FROM users u JOIN oidc_accounts o ON o.account_id=u.account_id
         WHERE o.issuer=? AND o.subject=?
     """, identity).fetchone()
     if user:
+        if user["active"] and display_name:
+            db.execute("UPDATE users SET display_name=? WHERE account_id=? AND display_name IS NOT ?",
+                       (display_name, user["account_id"], display_name))
         return user if user["active"] else None
     if not allow_new:
         return None
@@ -101,7 +115,8 @@ def sso_user(db, identity, login, allow_new):
         name = f"{base[:71]}-{secrets.token_hex(4)}"
     account_id = secrets.token_hex(16)
     salt, digest = credentials(secrets.token_urlsafe(32))
-    db.execute("INSERT INTO users (name,salt,hash,account_id) VALUES (?,?,?,?)", (name, salt, digest, account_id))
+    db.execute("INSERT INTO users (name,salt,hash,account_id,display_name) VALUES (?,?,?,?,?)",
+               (name, salt, digest, account_id, display_name))
     db.execute("INSERT INTO oidc_accounts VALUES (?,?,?)", (*identity, account_id))
     return {"name": name, "account_id": account_id}
 
@@ -142,6 +157,17 @@ def account_route(db, path, method, body, user, token):
             db.execute("UPDATE sessions SET name=? WHERE name=?", (updated, name))
             db.execute("UPDATE boards SET owner=? WHERE owner=?", (updated, name))
             db.execute("UPDATE members SET name=? WHERE name=?", (updated, name))
+            for row in db.execute("SELECT id,content FROM boards").fetchall():
+                content = json.loads(row["content"])
+                modified = False
+                for card in content.get("cards", []):
+                    people = card_assignees(card)
+                    if name in people:
+                        card["assignees"] = list(dict.fromkeys(updated if person == name else person for person in people))
+                        card.pop("assignee", None)
+                        modified = True
+                if modified:
+                    db.execute("UPDATE boards SET content=?,revision=revision+1 WHERE id=?", (json.dumps(content), row["id"]))
         return 200, {"name": updated}
     if path != "/api/admin/users":
         return 404, {"error": "Маршрут не найден"}
@@ -174,25 +200,110 @@ def account_route(db, path, method, body, user, token):
     return 405, {"error": "Метод не поддерживается"}
 
 
+def update_member(db, ident, owner, body, directory=None, issuer=None):
+    member, access = body["name"], body["role"]
+    subject = body.get("subject")
+    if not isinstance(member, str) or access not in {"editor", "viewer", "none"}:
+        raise ValueError()
+    if subject is not None:
+        if not isinstance(subject, str) or not 1 <= len(subject) <= 128 or access == "none":
+            raise ValueError()
+        if not directory or not issuer:
+            return 503, {"error": "Поиск Endls временно недоступен"}
+        person = directory.resolve(subject)
+        if not person:
+            return 404, {"error": "Аккаунт Endls больше недоступен"}
+        user = sso_user(db, (issuer, person["id"]), person["name"], True)
+        if not user:
+            return 403, {"error": "Доступ этого аккаунта к доскам отключён"}
+        member = user["name"]
+    if member == owner:
+        return 400, {"error": "У владельца уже есть доступ"}
+    if access == "none":
+        db.execute("UPDATE members SET role='former' WHERE board=? AND name=?", (ident, member))
+    else:
+        if not db.execute("SELECT 1 FROM users WHERE name=?", (member,)).fetchone():
+            return 404, {"error": "Выбери участника из результатов поиска Endls"}
+        db.execute("INSERT OR REPLACE INTO members VALUES (?,?,?)", (ident, member, access))
+    return 200, {}
+
+
+def board_members(db, ident, include_former=False):
+    return [dict(member) for member in db.execute(
+        """SELECT m.name,m.role,u.display_name AS displayName
+           FROM members m LEFT JOIN users u ON u.name=m.name
+           WHERE m.board=? AND (m.role!='former' OR ?) ORDER BY m.name""",
+        (ident, include_former)
+    )]
+
+
+def migrate_columns(content, ident="__completed__"):
+    while any(column["id"] == ident for column in content["columns"]):
+        ident = secrets.token_hex(12)
+    content["columns"].append({"id": ident, "title": content.pop("completedTitle", "Завершенные"), "completed": True})
+    for card in content.get("cards", []):
+        if card.get("done"):
+            card["column"] = ident
+    content["columnVersion"] = 1
+    content["legacyCompletedId"] = ident
+
+
+def card_assignees(card):
+    return card.get("assignees", [card["assignee"]] if card.get("assignee") else [])
+
+
+def board_snapshot(db, row):
+    ident, role = row["id"], row["role"]
+    content = json.loads(row["content"])
+    all_members = board_members(db, ident, include_former=True)
+    members = [member for member in all_members if member["role"] != "former"]
+    assignees = [row["owner"], *(member["name"] for member in members)]
+    allowed = {row["owner"], *(member["name"] for member in all_members)}
+    for card in content.get("cards", []):
+        card["assignees"] = [name for name in card_assignees(card) if name in allowed]
+        card.pop("assignee", None)
+    result = {"id": ident, "role": role, "revision": row["revision"], "content": content}
+    names = set(assignees if role in {"owner", "editor"} else [])
+    names.update(name for card in content.get("cards", []) for name in card["assignees"])
+    result["displayNames"] = {name: nickname for name, nickname in db.execute("""
+        SELECT name,display_name FROM users WHERE display_name IS NOT NULL AND
+        (name=? OR name IN (SELECT name FROM members WHERE board=?))
+    """, (row["owner"], ident)) if name in names}
+    if role in {"owner", "editor"}:
+        result["assignees"] = assignees
+        if role == "owner":
+            result["members"] = members
+    return result
+
+
 def valid_board(board):
     if not isinstance(board, dict) or not isinstance(board.get("title"), str) or not 1 <= len(board["title"].strip()) <= 300:
+        return False
+    description = board.get("description", "")
+    if not isinstance(description, str) or len(description) > 20000:
+        return False
+    if "completedTitle" in board and (
+        not isinstance(board["completedTitle"], str) or not 1 <= len(board["completedTitle"].strip()) <= 300
+    ):
         return False
     ids = {}
     for key in ("columns", "lanes", "cards"):
         items = board.get(key)
-        if not isinstance(items, list) or len(items) > 1000:
+        if not isinstance(items, list) or len(items) > (1001 if key == "columns" else 1000):
             return False
         ids[key] = set()
         for item in items:
             if not isinstance(item, dict):
                 return False
-            ident, title = item.get("id"), item.get("title")
+            ident, title = item.get("id"), item.get("title", "" if key == "lanes" else None)
             if not isinstance(ident, str) or not ident or ident in ids[key]:
                 return False
-            if not isinstance(title, str) or not title.strip() or len(title) > 300:
+            if not isinstance(title, str) or (key != "lanes" and (len(title) > 300 or not title.strip())):
+                return False
+            if key == "columns" and not isinstance(item.get("completed", False), bool):
                 return False
             ids[key].add(ident)
-    if not ids["columns"] or not ids["lanes"]:
+    if not ids["lanes"]:
         return False
     for card in board["cards"]:
         if card.get("column") not in ids["columns"] or card.get("lane") not in ids["lanes"]:
@@ -205,6 +316,12 @@ def valid_board(board):
             return False
         if any(not isinstance(card.get(key, ""), str) for key in ("description", "assignee", "due")):
             return False
+        assignees = card_assignees(card)
+        if (not isinstance(assignees, list) or any(not isinstance(name, str) or not name for name in assignees)
+                or len(set(assignees)) != len(assignees)):
+            return False
+        if card.get("priority", "normal") not in ("low", "normal", "high"):
+            return False
         if not isinstance(card.get("done", False), bool):
             return False
     return True
@@ -214,6 +331,7 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 15
     sso = None
     sso_only = False
+    directory = None
 
     def log_request(self, code="-", size="-"):
         path = urlsplit(self.path).path
@@ -446,18 +564,21 @@ class Handler(BaseHTTPRequestHandler):
             "/": ("index.html", "text/html"),
             "/app.js": ("app.js", "text/javascript"),
             "/style.css": ("style.css", "text/css"),
+            "/sortable.min.js": ("sortable.min.js", "text/javascript"),
+            "/sortable.LICENSE.txt": ("sortable.LICENSE.txt", "text/plain"),
             "/sw.js": ("sw.js", "text/javascript"),
             "/.well-known/assetlinks.json": ("assetlinks.json", "application/json"),
         }
-        if path in static:
+        if self.command == "GET" and path in static:
             name, mime = static[path]
             return self.send_data(200, (ROOT / "web" / name).read_bytes(), mime + "; charset=utf-8")
         self.api()
 
-    do_POST = do_PUT = do_GET
+    do_POST = do_PUT = do_DELETE = do_GET
 
     def api(self):
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         if not path.startswith("/api/"):
             return self.reply(404, {"error": "Страница не найдена"})
         if self.command != "GET":
@@ -476,14 +597,19 @@ class Handler(BaseHTTPRequestHandler):
             with database() as db:
                 if self.command != "GET":
                     db.execute("BEGIN IMMEDIATE")
-                result = self.route(db, path, body)
+                elif path == "/api/boards":
+                    db.execute("BEGIN")
+                result = self.route(db, path, body, parse_qs(url.query, keep_blank_values=True))
             self.reply(*result)
         except (ValueError, KeyError, TypeError):
             self.reply(400, {"error": "Некорректные данные"})
         except sqlite3.OperationalError:
             self.reply(503, {"error": "Хранилище временно недоступно"})
+        except DirectoryUnavailable:
+            self.reply(503, {"error": "Поиск Endls временно недоступен"})
 
-    def route(self, db, path, body):
+    def route(self, db, path, body, query=None):
+        query = query or {}
         method = self.command
         now = int(time.time())
         if path == "/api/health" and method == "GET":
@@ -526,6 +652,23 @@ class Handler(BaseHTTPRequestHandler):
         if not session:
             return 401, {"error": "Войди в аккаунт"}
         name = session["name"]
+        if path == "/api/invites/join" and method == "POST":
+            secret = body.get("token")
+            if not isinstance(secret, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", secret):
+                raise ValueError()
+            invite = db.execute("""
+                SELECT b.id,b.owner FROM board_invites i JOIN boards b ON b.id=i.board WHERE i.digest=?
+            """, (hashlib.sha256(secret.encode()).hexdigest(),)).fetchone()
+            if not invite:
+                return 404, {"error": "Приглашение больше недоступно"}
+            if invite["owner"] != name:
+                updated = db.execute("""
+                    INSERT INTO members VALUES (?,?,'editor')
+                    ON CONFLICT(board,name) DO UPDATE SET role='editor' WHERE members.role!='editor'
+                """, (invite["id"], name)).rowcount
+                if updated:
+                    db.execute("UPDATE boards SET revision=revision+1 WHERE id=?", (invite["id"],))
+            return 200, {"id": invite["id"]}
         if path == "/api/account" or path.startswith("/api/admin/"):
             if self.sso_only and (
                 path == "/api/account" or method == "POST" or "password" in body
@@ -534,19 +677,26 @@ class Handler(BaseHTTPRequestHandler):
             return account_route(db, path, method, body, session, token)
         if path == "/api/boards" and method == "GET":
             rows = db.execute("""
-                SELECT b.id, b.content, CASE WHEN b.owner=? THEN 'owner' ELSE m.role END AS role
-                FROM boards b LEFT JOIN members m ON m.board=b.id AND m.name=?
+                SELECT b.*, CASE WHEN b.owner=? THEN 'owner' ELSE m.role END AS role
+                FROM boards b LEFT JOIN members m ON m.board=b.id AND m.name=? AND m.role IN ('editor','viewer')
                 WHERE b.owner=? OR m.name IS NOT NULL ORDER BY b.rowid
-            """, (name, name, name))
-            return 200, {"name": name, "admin": bool(session["admin"]), "accountId": session["account_id"], "boards": [
+            """, (name, name, name)).fetchall()
+            result = {"name": name, "displayName": session["display_name"] or name,
+                      "admin": bool(session["admin"]), "accountId": session["account_id"], "boards": [
                 {"id": row["id"], "title": json.loads(row["content"])["title"], "role": row["role"]} for row in rows
             ]}
+            if "active" in query:
+                selected = next((row for row in rows if row["id"] == query["active"][0]), rows[0] if rows else None)
+                result["board"] = board_snapshot(db, selected) if selected else None
+            return 200, result
         if path == "/api/boards" and method == "POST":
             ident = secrets.token_hex(12)
             content = {
                 "title": body["title"],
-                "columns": [{"id": "todo", "title": "К работе"}, {"id": "doing", "title": "В работе"}],
-                "lanes": [{"id": "main", "title": "Основная"}],
+                "columns": [{"id": "todo", "title": "Сделать"},
+                            {"id": "__completed__", "title": "Завершено", "completed": True}],
+                "columnVersion": 1,
+                "lanes": [{"id": "main", "title": ""}],
                 "cards": [],
             }
             if not valid_board(content):
@@ -554,45 +704,106 @@ class Handler(BaseHTTPRequestHandler):
             db.execute("INSERT INTO boards VALUES (?,?,?,?)", (ident, name, 1, json.dumps(content)))
             return 201, {"id": ident}
         parts = path.split("/")
-        if len(parts) != 4 or parts[2] != "boards":
+        search = len(parts) == 5 and parts[4] == "participants" and method == "GET"
+        action = parts[4] if len(parts) == 5 and method == "POST" and parts[4] in {"invite", "leave"} else None
+        if (len(parts) != 4 and not search and not action) or parts[2] != "boards":
             return 404, {"error": "Маршрут не найден"}
         ident = parts[3]
         row = db.execute("""
             SELECT b.*, CASE WHEN b.owner=? THEN 'owner' ELSE m.role END AS role
-            FROM boards b LEFT JOIN members m ON m.board=b.id AND m.name=? WHERE b.id=?
+            FROM boards b LEFT JOIN members m ON m.board=b.id AND m.name=? AND m.role IN ('editor','viewer') WHERE b.id=?
         """, (name, name, ident)).fetchone()
         if not row or not row["role"]:
             return 404, {"error": "Доска недоступна"}
         role = row["role"]
-        if method == "GET":
-            result = {"id": ident, "role": role, "revision": row["revision"], "content": json.loads(row["content"])}
+        if action == "invite":
+            if role != "owner":
+                return 403, {"error": "Недостаточно прав"}
+            secret = secrets.token_urlsafe(32)
+            db.execute("INSERT INTO board_invites VALUES (?,?)", (hashlib.sha256(secret.encode()).hexdigest(), ident))
+            return 201, {"token": secret}
+        if action == "leave":
             if role == "owner":
-                result["members"] = [dict(member) for member in db.execute(
-                    "SELECT name,role FROM members WHERE board=? ORDER BY name", (ident,)
-                )]
-            return 200, result
+                return 403, {"error": "Владелец не может покинуть свою доску"}
+            db.execute("UPDATE members SET role='former' WHERE board=? AND name=?", (ident, name))
+            db.execute("UPDATE boards SET revision=revision+1 WHERE id=?", (ident,))
+            return 200, {}
+        if search:
+            if role != "owner":
+                return 403, {"error": "Недостаточно прав"}
+            term = query.get("q", [""])[0].strip()
+            if not 2 <= len(term) <= 90:
+                return 200, {"people": []}
+            if self.directory:
+                return 200, {"people": self.directory.search(term)}
+            if self.sso:
+                return 503, {"error": "Поиск Endls временно недоступен"}
+            return 200, {"people": [dict(user) for user in db.execute(
+                "SELECT name FROM users WHERE active=1 AND instr(lower(name), lower(?)) > 0 ORDER BY name LIMIT 15",
+                (term,),
+            )]}
+        if method == "GET":
+            return 200, board_snapshot(db, row)
+        if method == "DELETE":
+            if role != "owner":
+                return 403, {"error": "Удалить доску может только владелец"}
+            db.execute("DELETE FROM members WHERE board=?", (ident,))
+            db.execute("DELETE FROM board_invites WHERE board=?", (ident,))
+            db.execute("DELETE FROM boards WHERE id=?", (ident,))
+            return 200, {}
         if method == "PUT":
             if role not in {"owner", "editor"}:
                 return 403, {"error": "Доска доступна только для просмотра"}
-            if body.get("revision") != row["revision"] and body.get("overwrite") is not True:
-                return 409, {"error": "Доску уже изменили. Обнови её и повтори действие."}
             content = body["content"]
+            original = json.loads(row["content"])
+            legacy_revision = original.get("legacyRevision")
+            upgrade_draft = (
+                isinstance(content, dict) and not content.get("columnVersion") and
+                legacy_revision is not None and row["revision"] == legacy_revision + 1 and
+                body.get("revision") == legacy_revision
+            )
+            if body.get("revision") != row["revision"] and not upgrade_draft and body.get("overwrite") is not True:
+                return 409, {"error": "Доску уже изменили. Обнови её и повтори действие."}
+            if role != "owner" and isinstance(content, dict):
+                if "description" in original:
+                    content["description"] = original["description"]
+                else:
+                    content.pop("description", None)
             if not valid_board(content):
                 raise ValueError()
+            if upgrade_draft:
+                migrate_columns(content, original.get("legacyCompletedId", "__completed__"))
+            allowed = {row["owner"], *(member["name"] for member in board_members(db, ident))}
+            previous = {card["id"]: card for card in original.get("cards", [])}
+            retained = {card["id"] for card in content["cards"]}
+            if content["columns"] and any(not card.get("done") for card_id, card in previous.items() if card_id not in retained):
+                return 400, {"error": "Удалить можно только завершённую карточку"}
+            completed = {column["id"] for column in content["columns"] if column.get("completed")}
+            for card in content["cards"]:
+                assignees = card_assignees(card)
+                if set(assignees) - allowed - set(card_assignees(previous.get(card["id"], {}))):
+                    return 400, {"error": "Выбери исполнителя из участников доски"}
+                card["assignees"] = assignees
+                card.pop("assignee", None)
+                card["done"] = card["column"] in completed
+            if "member" in body:
+                if role != "owner":
+                    return 403, {"error": "Недостаточно прав"}
+                status, result = update_member(db, ident, name, body["member"])
+                if status != 200:
+                    return status, result
+            content["columnVersion"] = 1
+            content.pop("legacyRevision", None)
+            content.pop("legacyCompletedId", None)
             revision = row["revision"] + 1
             db.execute("UPDATE boards SET content=?,revision=? WHERE id=?", (json.dumps(content), revision, ident))
             return 200, {"revision": revision}
         if method == "POST" and role == "owner":
-            member, access = body["name"], body["role"]
-            if access not in {"editor", "viewer", "none"} or member == name:
-                raise ValueError()
-            if access == "none":
-                db.execute("DELETE FROM members WHERE board=? AND name=?", (ident, member))
-            else:
-                if not db.execute("SELECT 1 FROM users WHERE name=?", (member,)).fetchone():
-                    return 404, {"error": "Пользователь не найден"}
-                db.execute("INSERT OR REPLACE INTO members VALUES (?,?,?)", (ident, member, access))
-            return 200, {}
+            status, result = update_member(db, ident, name, body, self.directory, self.sso.issuer if self.sso else None)
+            if status != 200:
+                return status, result
+            db.execute("UPDATE boards SET revision=revision+1 WHERE id=?", (ident,))
+            return 200, {"members": board_members(db, ident)}
         return 403, {"error": "Недостаточно прав"}
 
 
@@ -619,4 +830,7 @@ if __name__ == "__main__":
                 parser.error("Set all four BOARD_OIDC variables")
             from deploy.oidc import OIDC
             Handler.sso = OIDC(*configured)
+            directory = DATA / "endls-directory.json"
+            if directory.is_file():
+                Handler.directory = EndlsDirectory(**json.loads(directory.read_text(encoding="utf-8")))
         ThreadingHTTPServer(("127.0.0.1", options.port), Handler).serve_forever()

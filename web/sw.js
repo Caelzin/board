@@ -1,5 +1,5 @@
-const SHELL = "board-shell-v11";
-const ASSETS = ["/", "/app.js", "/style.css"];
+const SHELL = "board-shell-v39";
+const ASSETS = ["/", "/app.js", "/style.css", "/sortable.min.js"];
 
 self.addEventListener("install", event => {
   event.waitUntil(caches.open(SHELL).then(cache => cache.addAll(ASSETS)).then(() => self.skipWaiting()));
