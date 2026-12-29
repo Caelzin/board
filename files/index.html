@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Файлы · Endls</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script>
+<header><strong>Endls</strong><a href="https://board.endls.ru/">Доски ↗</a><span id="login"></span><button id="leave" title="Выйти из Файлов" aria-label="Выйти из Файлов">↪</button></header>
+<main><section><h1>Мои файлы</h1><button id="upload">↑ Загрузить</button><input type="file" id="input" multiple hidden></section>
+<section><select id="folder" aria-label="Папка"></select><button id="new" title="Создать папку" aria-label="Создать папку">＋</button><input type="search" id="search" placeholder="Поиск" aria-label="Поиск"></section>
+<p id="status" role="status"></p><div id="list"></div>
+<dialog><form><h2>Свойства</h2><label>Имя<input id="name" required maxlength="180"></label><label>Папка<input id="path" maxlength="180" placeholder="Без папки" list="folders"></label><datalist id="folders"></datalist><section><button type="button" id="cancel">Отмена</button><button>Сохранить</button></section></form></dialog>
+</main></html>

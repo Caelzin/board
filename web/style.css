@@ -208,6 +208,27 @@ dialog .mention-field textarea { position: relative; display: block; background:
 .card-dialog > .dialog-close { position: absolute; inset: 0 0 auto auto; }
 .card-dialog > .card-title-field { padding-inline-end: 6rem; }
 .card-dialog > .watch-card { position: absolute; inset: 0 2.85rem auto auto; }
+.card-description { display: grid; gap: .3rem; min-width: 0; }
+.card-description-head { display: flex; justify-content: space-between; align-items: center; min-height: 1.45rem; }
+.card-description-head .icon-button { min-height: 1.45rem; line-height: 1; }
+.card-file-rows, .card-files .card-file-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .7rem; }
+.card-files > :is(div, small):empty { display: none; }
+.card-files .card-file-controls { margin-top: .3rem; }
+.card-file-photo { position: relative; }
+.card-photo-thumb { padding: 0; border: 0; display: block; overflow: hidden; }
+.card-photo-thumb img { display: block; width: 8rem; height: 4.25rem; object-fit: cover; background: var(--sidebar); }
+.card-file-photo > .icon-button { position: absolute; inset: .15rem .15rem auto auto; min-width: 1.35rem; min-height: 1.35rem; padding: 0; line-height: 1; border-radius: 50%; background: #fff; }
+.card-file-document, .card-file-download { display: flex; align-items: center; gap: .45rem; min-width: 0; }
+.card-file-download span { overflow-wrap: anywhere; min-width: 0; }
+.card-file-download .line-icon { flex-shrink: 0; }
+dialog.card-photo-viewer { width: auto; max-width: calc(100vw - 1rem); max-height: calc(100dvh - 1rem); padding: 2.55rem .4rem .4rem; overflow: hidden; }
+.card-photo-viewer::backdrop { background: #171d20dd; }
+.card-photo-viewer > .icon-button { position: absolute; top: .15rem; right: .15rem; }
+.card-photo-viewer img { display: block; max-width: calc(100vw - 2rem); max-height: calc(100dvh - 4.2rem); width: auto; height: auto; object-fit: contain; }
+@media (pointer: coarse) {
+  .card-description-head .icon-button { min-width: 44px; min-height: 44px; }
+  .card-file-photo > .icon-button { min-width: 30px; min-height: 30px; }
+}
 .watch-card[aria-pressed=true] { color: var(--accent); background: var(--sidebar); }
 .mention-results { display: grid; max-height: 10rem; overflow: auto; border: 1px solid var(--line); border-radius: .45rem; }
 .mention-results button { text-align: left; border: none; overflow-wrap: anywhere; }

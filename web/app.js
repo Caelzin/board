@@ -770,6 +770,129 @@ function priorityPicker(card, editable, setPriority) {
   return section;
 }
 
+function cardFiles(board, card, editable) {
+  const box = element("div", "", "card-files");
+  const rows = element("div", "", "card-file-rows");
+  const controls = element("div", "", "card-file-controls row");
+  const message = element("small");
+  message.setAttribute("role", "status");
+  const url = params => "/api/storage/?" + new URLSearchParams({ board, card, ...params });
+  const toggle = button("", () => {
+    controls.hidden = !controls.hidden;
+    toggle.setAttribute("aria-expanded", String(!controls.hidden));
+    if (!controls.hidden) controls.firstElementChild.focus();
+  }, "icon-button");
+  toggle.append(lineIcon("M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l9.4-9.4a3.7 3.7 0 0 1 5.2 5.2l-9.4 9.4a1.8 1.8 0 0 1-2.6-2.6l8.6-8.6"));
+  toggle.title = "Прикрепить файл";
+  toggle.setAttribute("aria-label", toggle.title);
+  toggle.setAttribute("aria-expanded", "false");
+  controls.hidden = true;
+
+  function showPhoto(file, src) {
+    const viewer = element("dialog", "", "card-photo-viewer");
+    const image = element("img");
+    image.src = src;
+    image.alt = file.name;
+    viewer.setAttribute("aria-label", file.name);
+    const close = button("×", () => viewer.close(), "icon-button");
+    close.setAttribute("aria-label", "Закрыть фото");
+    viewer.append(close, image);
+    viewer.addEventListener("close", () => viewer.remove(), { once: true });
+    dialog.append(viewer);
+    viewer.showModal();
+  }
+  async function request(params = {}, method = "GET", body) {
+    const response = await fetch(url(params), { method, body });
+    if (response.status === 413) throw Error("До 50 МБ на файл");
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error || "Файлы недоступны");
+    return result;
+  }
+  async function update(action) {
+    controls.inert = rows.inert = true;
+    message.textContent = "…";
+    try {
+      if (action) await action();
+      const { files } = await request();
+      rows.replaceChildren(...files.map(file => {
+        const row = element("div", "", file.image ? "card-file-photo" : "card-file-document");
+        if (file.image) {
+          const src = url({ id: file.id, inline: 1 });
+          const open = button("", () => showPhoto(file, src), "card-photo-thumb");
+          const image = element("img");
+          image.src = src;
+          image.alt = file.name;
+          image.loading = "lazy";
+          open.setAttribute("aria-label", "Открыть фото «" + file.name + "»");
+          open.append(image);
+          row.append(open);
+        } else {
+          const link = element("a", "", "card-file-download");
+          link.href = url({ id: file.id });
+          link.download = file.name;
+          link.setAttribute("aria-label", "Скачать «" + file.name + "»");
+          link.append(lineIcon("M6 3h8l4 4v14H6z M14 3v5h4"), element("span", file.name),
+            lineIcon("M12 3v12m-5-5 5 5 5-5M4 20h16"));
+          row.append(link);
+        }
+        if (editable) {
+          const remove = button("×", () => {
+            if (confirm("Убрать файл из карточки?")) update(() => request({ id: file.id }, "DELETE"));
+          }, "icon-button");
+          remove.title = "Убрать из карточки";
+          remove.setAttribute("aria-label", remove.title);
+          row.append(remove);
+        }
+        return row;
+      }));
+      message.textContent = "";
+    } catch (error) {
+      message.textContent = error.message;
+      message.append(button("Повторить", () => update(action), "add-action"));
+    } finally { controls.inert = rows.inert = false; }
+  }
+  if (editable) {
+    const picker = element("select");
+    picker.setAttribute("aria-label", "Выбрать файл");
+    picker.hidden = true;
+    picker.style.maxWidth = "100%";
+    const attach = async source => {
+      await request({ source }, "POST");
+      controls.hidden = true;
+      picker.hidden = true;
+      toggle.setAttribute("aria-expanded", "false");
+    };
+    picker.onchange = () => {
+      const source = picker.value;
+      if (source) update(() => attach(source));
+      picker.selectedIndex = 0;
+    };
+    const browse = button("Из Файлов", () => update(async () => {
+      const { files } = await request({ personal: 1 });
+      picker.replaceChildren(new Option(files.length ? "Выбрать файл…" : "Нет файлов", ""),
+        ...files.map(f => new Option([f.folder, f.name].filter(Boolean).join(" / "), f.id)));
+      picker.hidden = false;
+    }), "add-action");
+    const upload = element("input");
+    upload.type = "file";
+    upload.hidden = true;
+    upload.onchange = () => {
+      const file = upload.files[0];
+      upload.value = "";
+      let id;
+      if (file) update(async () => {
+        id ??= (await request({ personal: 1, name: file.name }, "POST", file)).id;
+        await attach(id);
+      });
+    };
+    const add = button("Загрузить", () => upload.click(), "add-action");
+    controls.append(add, upload, browse, picker);
+  }
+  box.append(rows, controls, message);
+  update();
+  return { box, toggle: editable ? toggle : null };
+}
+
 const inbox = element("dialog", "", "notification-panel");
 inbox.setAttribute("aria-label", "Уведомления");
 document.body.append(inbox);
@@ -1340,7 +1463,15 @@ function openCard(card, highlightedTask = null) {
     current.assignees = add ? [...new Set([...people, name])] : people.filter(person => person !== name);
   }, true));
   const members = new Set(board.assignees || []);
-  const descriptionField = field("Описание", description);
+  const descriptionField = element("div", "", "card-description");
+  const descriptionHead = element("div", "", "card-description-head");
+  description.id = "card-description-input";
+  const descriptionLabel = element("label", "Описание");
+  descriptionLabel.htmlFor = description.id;
+  const { box: attachments, toggle: attachFile } = cardFiles(boardId, card.id, editable);
+  descriptionHead.append(descriptionLabel);
+  if (attachFile) descriptionHead.append(attachFile);
+  descriptionField.append(descriptionHead, description, attachments);
   const paintDescription = highlightField(description, members);
   const fields = [titleField, descriptionField, cardComments(boardId, card.id, editable, members, paintDescription),
     metadata, assignees, element("h3", "Подзадачи"), list];
@@ -2178,6 +2309,8 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape" && closeProfileMenu()) event.preventDefault();
 });
 window.closeBoardOverlay = () => {
+  const photo = dialog.querySelector(".card-photo-viewer[open]");
+  if (photo) { photo.close(); return true; }
   const menu = find(".column-menu");
   if (menu) { menu.remove(); return true; }
   const mentions = find(".mention-results");
@@ -2294,6 +2427,11 @@ try { requestedBoard ||= sessionStorage.getItem(returnBoardKey); } catch {}
 sync(requestedBoard || board?.id).then(async () => {
   try { sessionStorage.removeItem(returnBoardKey); } catch {}
   await joinInvitation();
+  const requestedCard = startupUrl.searchParams.get("card");
+  if (requestedCard && board?.id === requestedBoard) {
+    const card = board.content.cards.find(item => item.id === requestedCard);
+    if (card && !dialog.open) openCard(card);
+  }
 }).catch(async error => {
   if (error.status !== 401) return report(error);
   signedOut();
