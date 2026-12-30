@@ -8,27 +8,40 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
 import kotlinx.coroutines.CancellationException
@@ -248,37 +261,55 @@ internal fun BoardApp(api: BoardApi, callbacks: StateFlow<SignInReturn?>, signIn
     }
     editor?.let { draft ->
         var title by remember(draft) { mutableStateOf("") }
+        fun submit() {
+            val name = title.trim()
+            if (busy || name.isEmpty()) return
+            if (draft == Editor.Board) run {
+                val created = api.post("/api/boards", JSONObject().put("title", name))
+                editor = null
+                refresh(created.getString("id"))
+            } else editBoard { content ->
+                val entry = JSONObject().put("id", UUID.randomUUID().toString()).put("title", name)
+                when (draft) {
+                    Editor.Board -> Unit
+                    Editor.Column -> content.getJSONArray("columns").put(entry)
+                    Editor.Lane -> content.getJSONArray("lanes").put(entry)
+                    is Editor.Card -> content.getJSONArray("cards")
+                        .put(entry.put("column", draft.column).put("lane", draft.lane).put("description", ""))
+                }
+            }
+        }
+        val createsCard = draft is Editor.Card
         AlertDialog(
             onDismissRequest = { if (!busy) { editor = null; error = null } },
             title = { Text(draft.label) },
             text = {
                 Column {
-                    OutlinedTextField(title, { title = if (draft == Editor.Lane) it else it.take(300) },
-                        label = { Text("Название") }, singleLine = true)
+                    CreationTitleField(title, { title = if (draft == Editor.Lane) it else it.take(300) },
+                        submitOnEnter = if (createsCard) ::submit else null)
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             },
             confirmButton = {
-                TextButton(enabled = !busy && title.isNotBlank(), onClick = {
-                    if (draft == Editor.Board) run {
-                        val created = api.post("/api/boards", JSONObject().put("title", title.trim()))
-                        editor = null
-                        refresh(created.getString("id"))
-                    } else editBoard { content ->
-                        val entry = JSONObject().put("id", UUID.randomUUID().toString()).put("title", title.trim())
-                        when (draft) {
-                            Editor.Board -> Unit
-                            Editor.Column -> content.getJSONArray("columns").put(entry)
-                            Editor.Lane -> content.getJSONArray("lanes").put(entry)
-                            is Editor.Card -> content.getJSONArray("cards")
-                                .put(entry.put("column", draft.column).put("lane", draft.lane).put("description", ""))
-                        }
-                    }
-                }) { Text("Добавить") }
+                TextButton(enabled = !busy && title.isNotBlank(), onClick = ::submit) { Text("Добавить") }
             },
             dismissButton = { TextButton(enabled = !busy, onClick = { editor = null; error = null }) { Text("Отмена") } }
         )
     }
+}
+
+@Composable
+internal fun CreationTitleField(title: String, onTitleChange: (String) -> Unit, submitOnEnter: (() -> Unit)?) {
+    val enter = if (submitOnEnter != null) Modifier.onPreviewKeyEvent { event ->
+        if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
+        if (event.type == KeyEventType.KeyUp) submitOnEnter()
+        true
+    } else Modifier
+    OutlinedTextField(
+        title, onTitleChange, modifier = enter, label = { Text("Название") }, singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = if (submitOnEnter != null) ImeAction.Done else ImeAction.Default),
+        keyboardActions = if (submitOnEnter != null) KeyboardActions(onDone = { submitOnEnter() }) else KeyboardActions.Default
+    )
 }
 
 private sealed class Editor(val label: String) {
@@ -329,8 +360,21 @@ private fun BoardView(board: JSONObject, busy: Boolean, open: (JSONObject) -> Un
 
 @Composable
 private fun CompactPlus(label: String, enabled: Boolean, action: () -> Unit) {
-    Text("＋", Modifier.semantics { contentDescription = label }.clickable(enabled = enabled, onClick = action)
-        .padding(horizontal = 8.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.primary)
+    var focused by remember { mutableStateOf(false) }
+    val focusRing = if (focused && enabled) {
+        Modifier.border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(6.dp))
+    } else Modifier
+    Box(
+        Modifier.size(28.dp)
+            .then(focusRing)
+            .onFocusChanged { focused = it.isFocused }
+            .semantics { contentDescription = label }
+            .clickable(enabled = enabled, role = Role.Button, onClick = action),
+        contentAlignment = Alignment.Center
+    ) {
+        Text("+", Modifier.clearAndSetSemantics {},
+            color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
 
 @Composable
