@@ -84,6 +84,10 @@ class PersonalAPI(unittest.TestCase):
         self.call("POST", url, {"text": "hi", "author": "other"}, 400)
         self.call("POST", web, {"text": "First"}, 201)
         ident = self.call("POST", url, {"text": "A\n B"}, 201)["id"]
+        def counts():
+            return self.call("GET", "/api/boards?active=" + self.board)["board"]["commentCounts"]
+
+        self.assertEqual(counts(), {card: 2})
         first, second = self.call("GET", web)
         self.assertEqual((first["text"], second["text"], second["author"]), ("First", "A\n B", "owner"))
         self.assertIsNone(second["edited"])
@@ -102,6 +106,7 @@ class PersonalAPI(unittest.TestCase):
         with server.database() as db:
             db.execute("UPDATE boards SET owner='other'")
             db.execute("INSERT INTO members VALUES (?, 'owner','viewer')", (self.board,))
+        self.assertEqual(counts(), {card: 2})
         self.assertFalse(self.call("GET", web)[1]["canEdit"])
         with server.database() as db:
             db.execute("UPDATE comments SET text=? WHERE id=?", ("@owner, @unknown mail@other", ident))
@@ -122,6 +127,7 @@ class PersonalAPI(unittest.TestCase):
             db.execute("UPDATE boards SET owner='owner'")
         self.call("PATCH", item, {"text": "no"}, 403)
         self.call("DELETE", item)
+        self.assertEqual(counts(), {card: 1})
         self.call("DELETE", item, status=404)
         target = f"/api/v1/cards/{card}?board={self.board}"
         self.call("PATCH", target, {"column": "__completed__"})

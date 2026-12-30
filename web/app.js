@@ -172,6 +172,7 @@ async function refreshBoard(id) {
     (snapshot?.revision !== board?.revision && (!pending || JSON.stringify(snapshot?.content) !== JSON.stringify(board?.content))) ||
     JSON.stringify(snapshot?.assignees) !== JSON.stringify(board?.assignees) ||
     JSON.stringify(snapshot?.displayNames) !== JSON.stringify(board?.displayNames) ||
+    JSON.stringify(snapshot?.commentCounts) !== JSON.stringify(board?.commentCounts) ||
     JSON.stringify(snapshot?.members) !== JSON.stringify(board?.members);
   session = current;
   board = snapshot;
@@ -424,7 +425,7 @@ function accountSettings() {
   const actions = [button("Изменить логин", () => accountForm(true)),
     button("Сменить пароль", () => accountForm(false))];
   if (ssoAvailable) actions.push(button("Привязать Endls", () => {
-    modal("Привязать Endls", [field("Текущий пароль приложения", passwordInput("password", "current-password"))],
+    modal("Привязать Endls", [field("Текущий пароль канбана", passwordInput("password", "current-password"))],
       data => saveAccount("sso/link", "POST", data, result => { location.assign(result.url); return true; }));
   }));
   modal("Настройки аккаунта", [], null, actions);
@@ -1698,6 +1699,14 @@ function cardView(card) {
     description.title = "Есть описание";
     description.append(lineIcon("M6 3h8l4 4v14H6z M14 3v5h4 M9 11h.2 M9 14h.2 M9 17h.2 M12 11h3 M12 14h3 M12 17h3"));
     meta.append(description);
+  }
+  const count = board.commentCounts?.[card.id];
+  if (count > 0) {
+    const comments = element("span", "", "card-comment-count");
+    comments.setAttribute("role", "img");
+    comments.setAttribute("aria-label", `Комментарии (${count})`);
+    comments.append(lineIcon("M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 4v-4a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2Z"), ` (${count})`);
+    meta.append(comments);
   }
   if (priority !== "normal" && priorities[priority]) {
     const [priorityText, priorityName] = priorities[priority];

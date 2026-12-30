@@ -1,4 +1,4 @@
-"""Single-process board HTTP server backed by SQLite."""
+"""Single-process kanban HTTP server backed by SQLite."""
 import argparse
 import agent_api
 import notifications
@@ -275,6 +275,9 @@ def board_snapshot(db, row):
         card["assignees"] = [name for name in card_assignees(card) if name in allowed]
         card.pop("assignee", None)
     result = {"id": ident, "role": role, "revision": row["revision"], "content": content}
+    result["commentCounts"] = dict(db.execute(
+        "SELECT card, COUNT(*) FROM comments WHERE board=? GROUP BY card", (ident,)
+    ))
     names = set(assignees if role in {"owner", "editor"} else [])
     names.update(name for card in content.get("cards", []) for name in card["assignees"])
     result["displayNames"] = {name: nickname for name, nickname in db.execute("""

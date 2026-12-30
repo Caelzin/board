@@ -1,4 +1,5 @@
 const apps = new Map([
+  ["watch-room", { name: "Watch Room", home: "https://watch.endls.ru/sso/finish", login: "https://watch.endls.ru/sso/login" }],
   ["board", {
     name: "Доски", home: "https://board.endls.ru/", login: "https://board.endls.ru/sso/login",
     androidStart: "https://board.endls.ru/sso/android/start",

@@ -1,4 +1,4 @@
-"""Loopback-only Keycloak pilot with two independent board instances."""
+"""Loopback-only Keycloak pilot with two independent kanban instances."""
 import hashlib
 import json
 import os
