@@ -572,6 +572,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.sso_android_return(parsed)
             if self.command == "POST" and path == "/sso/android/exchange":
                 return self.sso_android_exchange()
+        if self.command == "GET" and path == "/favicon.ico":
+            return self.send_data(200, (ROOT / "web" / "favicon.ico").read_bytes(), "image/vnd.microsoft.icon")
         static = {
             "/": ("index.html", "text/html"),
             "/app.js": ("app.js", "text/javascript"),

@@ -19,7 +19,7 @@ if (!$env:BOARD_APK_KEY_PASSWORD) { throw 'Set BOARD_APK_KEY_PASSWORD for the si
 & javac -encoding UTF-8 --release 8 -classpath $jar -d $classes "$PSScriptRoot/src/ru/endls/board/BoardActivity.java"
 & jar cf "$build/classes.jar" -C $classes .
 & "$tools/d8.bat" --lib $jar --min-api 26 --output $dex "$build/classes.jar"
-& "$tools/aapt.exe" package -f -M "$PSScriptRoot/AndroidManifest.xml" -I $jar -F "$build/unsigned.apk"
+& "$tools/aapt.exe" package -f -M "$PSScriptRoot/AndroidManifest.xml" -S "$PSScriptRoot/src/main/res" -I $jar -F "$build/unsigned.apk"
 Push-Location $dex
 try { & "$tools/aapt.exe" add "$build/unsigned.apk" classes.dex }
 finally { Pop-Location }
