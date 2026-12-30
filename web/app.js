@@ -917,18 +917,20 @@ function showBadge() {
   bell.title = count ? "Непрочитанных — " + count : "Уведомления";
 }
 
-let inboxReads = Promise.resolve();
-function markNotificationsRead(selection) {
+let inboxUpdates = Promise.resolve();
+function updateNotifications(method, selection) {
   const account = session.accountId;
-  const pending = inboxReads.then(async () => {
+  const pending = inboxUpdates.then(async () => {
     if (session?.accountId !== account) return;
-    const summary = await api("notifications", "POST", selection);
+    const summary = method === "DELETE"
+      ? await api("notifications?" + new URLSearchParams(selection), method)
+      : await api("notifications", method, selection);
     if (session?.accountId !== account) return;
     session.inbox = summary;
     showBadge();
     if (!summary.unread) inbox.querySelector(".inbox-header .add-action")?.remove();
   });
-  inboxReads = pending.catch(() => {});
+  inboxUpdates = pending.catch(() => {});
   return pending;
 }
 
@@ -971,7 +973,7 @@ async function loadInbox(before) {
       if (result.unread) header.append(button("Прочитать все", async event => {
         event.currentTarget.disabled = true;
         try {
-          await markNotificationsRead({ through: result.items[0].id });
+          await updateNotifications("POST", { through: result.items[0].id });
           if (!header.isConnected || !inbox.open) return;
           loadInbox();
         } catch { if (header.isConnected && inbox.open) inboxFailure(); }
@@ -987,7 +989,36 @@ async function loadInbox(before) {
       const time = new Date(item.created * 1000).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" });
       row.append(element("small", item.actor + " · " + eventLabels[item.kind]),
         element("strong", item.cardTitle), element("small", item.boardTitle + " · " + time));
-      list.append(android && !item.seen ? swipeNotification(row, item) : row);
+      const wrapper = element("div", "", "inbox-entry");
+      wrapper.append(android && !item.seen ? swipeNotification(row, item) : row);
+      const error = element("small");
+      error.setAttribute("role", "status");
+      const clear = button("×", async () => {
+        if (clear.hasAttribute("aria-disabled")) return;
+        clear.setAttribute("aria-disabled", "true");
+        error.remove();
+        try {
+          await updateNotifications("DELETE", { id: item.id });
+          if (!wrapper.isConnected) return;
+          if (document.activeElement === clear) {
+            const next = wrapper.nextElementSibling?.querySelector(".inbox-item") ||
+              wrapper.previousElementSibling?.querySelector(".inbox-item") ||
+              list.querySelector(".inbox-more") || inbox.querySelector(".inbox-header .icon-button");
+            next?.focus();
+          }
+          wrapper.remove();
+          if (!list.childElementCount) list.append(element("div", "Уведомлений пока нет", "inbox-empty"));
+        } catch {
+          error.textContent = "Не удалось убрать уведомление. Попробуйте ещё раз.";
+          row.append(error);
+        } finally {
+          clear.removeAttribute("aria-disabled");
+        }
+      }, "inbox-clear");
+      clear.title = "Убрать уведомление";
+      clear.setAttribute("aria-label", clear.title);
+      wrapper.append(clear);
+      list.append(wrapper);
     }
     if (result.more) list.append(button("Показать ещё", () => loadInbox(result.items.at(-1).id), "inbox-more"));
   } catch { if (version === inboxVersion) inboxFailure(); }
@@ -1042,7 +1073,7 @@ function swipeNotification(row, item) {
     saving = true;
     error.remove();
     try {
-      await markNotificationsRead({ id: item.id });
+      await updateNotifications("POST", { id: item.id });
       item.seen = true;
       row.classList.remove("unread");
     } catch {
@@ -1069,7 +1100,7 @@ async function openNotification(item) {
     if (!card) { notice("Карточка больше недоступна."); return; }
     history.replaceState(null, "", "/?board=" + encodeURIComponent(item.board));
     openCard(card);
-    if (!item.seen) await markNotificationsRead({ id: item.id });
+    if (!item.seen) await updateNotifications("POST", { id: item.id });
   } catch (e) { notice(e.message || "Не удалось открыть уведомление"); }
 }
 
@@ -1792,7 +1823,8 @@ function laneSeparator(lane) {
   const row = element("div", "", "lane-heading");
   row.boardPlacement = { lane: lane.id };
   const caption = element("div", "", "lane-caption");
-  if (lane.title?.trim()) caption.append(element("h2", lane.title));
+  const title = lane.title?.trim();
+  if (title || canEdit()) caption.append(element("h2", title ? lane.title : "Без названия", "group-drag-handle"));
   if (canEdit()) {
     row.classList.add("editable-lane");
     row.oncontextmenu = event => {
@@ -1924,9 +1956,7 @@ function renderLanes(columns, lanes, cards) {
   }
   sortableGroups(rows, "lanes", {
     draggable: ">.board-lane",
-    handle: ".lane-heading",
-    filter: ".board-group-menu-button",
-    preventOnFilter: false,
+    handle: ".group-drag-handle",
     direction: "vertical"
   });
   return rows;
@@ -1956,9 +1986,10 @@ function renderTable(columns, lanes, cards) {
     if (column.completed) {
       const toggle = button("", event => { event.stopPropagation(); toggleCompleted(column); }, "completed-toggle");
       labelCompletedToggle(toggle, column);
+      toggle.classList.toggle("group-drag-handle", !columnCollapsed(column));
       heading.append(toggle);
       if (columnCollapsed(column)) heading.onclick = () => toggleCompleted(column);
-    } else heading.append(element("h2", column.title));
+    } else heading.append(element("h2", column.title, "group-drag-handle"));
     if (canEdit() && !columnCollapsed(column)) {
       const tools = element("div", "", "column-tools");
       tools.append(groupMenuButton("columns", column));
@@ -2122,8 +2153,7 @@ function openGroupMenu(key, group, anchor, pointer) {
 function sortableColumns(headings) {
   sortableGroups(headings, "columns", {
     draggable: ">.manual-column",
-    filter: ".board-group-menu-button",
-    preventOnFilter: false,
+    handle: ".group-drag-handle",
     direction: "horizontal"
   });
 }
@@ -2194,6 +2224,7 @@ function renderAndroid(columns, lanes, cards) {
       render();
       find('.mobile-column[aria-pressed="true"]')?.focus({ preventScroll: true });
     }, "mobile-column");
+    tab.classList.toggle("group-drag-handle", !columnCollapsed(column));
     if (column.completed) {
       tab.classList.add("completed-toggle");
       labelCompletedToggle(tab, column);

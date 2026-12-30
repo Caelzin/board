@@ -610,7 +610,9 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 return self.reply(403, {"error": "Запрос с другого сайта"})
         try:
-            empty_delete = self.command == "DELETE" and (personal or path == "/api/comments" or path.startswith("/api/tokens/"))
+            empty_delete = self.command == "DELETE" and (
+                personal or path in ("/api/comments", "/api/notifications") or path.startswith("/api/tokens/")
+            )
             body = self.read_body() if self.command != "GET" and not empty_delete else {}
             if self.sso and path == "/api/sso/link" and self.command == "POST":
                 if self.sso_only:

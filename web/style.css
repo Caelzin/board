@@ -104,7 +104,7 @@ main:has(.scroller) { padding-inline-end: 0; padding-bottom: 0; }
 .column-heading h2 { padding: .2rem .55rem; border-radius: 6px; background: #e9eee7; font-size: .82rem; font-weight: 650; }
 .column-tools { display: flex; flex: none; align-items: center; }
 .column-tools .icon-button { min-width: 1.65rem; min-height: 1.65rem; padding-inline: .16rem; }
-.column-heading.editable-column, .editable-lane, .subtask-card { cursor: grab; }
+.editable-column .group-drag-handle, .editable-lane .group-drag-handle, .subtask-card { cursor: grab; }
 .completed-toggle { display: inline-flex; align-items: center; gap: .35rem; }
 .column-heading .completed-toggle { padding: .2rem .55rem; border: 0; border-radius: 6px; background: #e9eee7; font-size: .82rem; font-weight: 650; }
 .column-heading:has(.completed-toggle[aria-expanded="false"]) { justify-content: center; padding-inline: .2rem; }
@@ -119,6 +119,7 @@ main:has(.scroller) { padding-inline-end: 0; padding-bottom: 0; }
 .lane-heading { grid-column: 1 / -1; border-top: 1px solid var(--line); min-width: 0; min-height: 1.4rem; }
 .lane-caption { position: sticky; left: .4rem; width: max-content; max-width: calc(100cqw - .8rem); display: flex; align-items: center; gap: .2rem; min-height: 1.5rem; padding: .15rem .45rem; color: var(--muted); background: var(--canvas); }
 .lane-caption h2 { min-width: 0; font-size: .72rem; font-weight: 500; overflow-wrap: anywhere; }
+.editable-lane .group-drag-handle { padding: .15rem .3rem; margin: -.15rem 0 -.15rem -.3rem; }
 .lane-caption .board-group-menu-button { flex: none; min-width: 1.4rem; min-height: 1.2rem; padding: 0; font-size: 1rem; line-height: 1; }
 .lane-caption .board-group-menu-button:hover { border-color: transparent; }
 .cell { min-height: 5rem; display: flex; flex-direction: column; gap: .5rem; padding: .25rem .7rem .75rem; }
@@ -149,7 +150,7 @@ main:has(.scroller) { padding-inline-end: 0; padding-bottom: 0; }
 .other-assignee { background: #fff; box-shadow: inset 0 0 0 1px #eaf0e8; }
 .card-description-icon { display: inline-flex; }
 .priority-indicator { font-weight: 700; }
-.priority-low > .card-face .card-title, .priority-low .priority-indicator, .priority-options .priority-low { color: #767d77; }
+.priority-low > .card-face .card-title, .priority-low > .subtask-list .card-title, .priority-low .priority-indicator, .priority-options .priority-low { color: #767d77; }
 .priority-high > .card-face { background: #fff4f3; }
 .priority-high .priority-indicator, .priority-options .priority-high { color: #a32636; }
 .priority-options { display: flex; gap: .25rem; }
@@ -244,7 +245,19 @@ dialog.card-photo-viewer { width: auto; max-width: calc(100vw - 1rem); max-heigh
 .inbox-header .add-action { font-size: .85rem; padding: .35rem; }
 .inbox-list { overflow: auto; overscroll-behavior: contain; }
 .inbox-empty { padding: 1.2rem; color: var(--muted); text-align: center; }
+.inbox-entry { position: relative; }
 .inbox-item { display: grid; gap: .18rem; width: 100%; padding: .7rem 1rem .7rem 1.45rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; text-align: left; overflow-wrap: anywhere; }
+.inbox-entry .inbox-item { padding-inline-end: 2rem; outline-offset: -3px; }
+.inbox-clear { position: absolute; inset: .3rem .35rem auto auto; width: 1.4rem; height: 1.4rem; padding: 0; border: 0; background: transparent; color: var(--muted); font-size: .95rem; line-height: 1; }
+.inbox-clear:hover { color: var(--accent); }
+@media (hover: hover) and (pointer: fine) {
+  .inbox-entry:not(:hover) > .inbox-clear:not(:focus-visible) { opacity: 0; pointer-events: none; }
+}
+@media (pointer: coarse) {
+  .inbox-clear { width: 2rem; height: 2rem; }
+  .inbox-entry .inbox-item { padding-inline-end: 2.5rem; }
+}
+.inbox-swipe.dragging + .inbox-clear { opacity: 0; pointer-events: none; }
 .inbox-item small { color: var(--muted); }
 .inbox-item.unread { position: relative; background: #f0f7ef; }
 .inbox-item.unread::before { content: ""; position: absolute; left: .55rem; top: 1.1rem; width: .44rem; height: .44rem; border-radius: 50%; background: var(--accent); }
@@ -253,7 +266,6 @@ dialog.card-photo-viewer { width: auto; max-width: calc(100vw - 1rem); max-heigh
 .inbox-swipe-action { position: absolute; inset: 0 0 0 auto; display: grid; place-items: center; width: 3rem; color: white; font-size: 1.35rem; pointer-events: none; }
 .inbox-swipe.armed { background: var(--accent); }
 .inbox-swipe .inbox-item { position: relative; transition: transform 160ms ease-out; }
-.inbox-swipe .inbox-item:focus-visible { outline-offset: -3px; }
 .inbox-swipe.dragging .inbox-item { transition: none; user-select: none; }
 @media (prefers-reduced-motion: reduce) {
   .inbox-swipe .inbox-item { transition: none; }

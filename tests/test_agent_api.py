@@ -178,6 +178,15 @@ class PersonalAPI(unittest.TestCase):
         self.cookie = "sso.reader"
         self.assertEqual(self.call("GET", "/api/boards?active=" + self.board)["inbox"]["unread"], 5)
         self.assertEqual(self.call("POST", "/api/notifications", {"through": data["latest"]})["unread"], 0)
+        dismiss = f"/api/notifications?id={assigned['id']}"
+        self.call("DELETE", f"{inbox}?id={assigned['id']}", status=403)
+        self.cookie = "sso.test"
+        self.call("DELETE", dismiss)
+        self.cookie = "sso.reader"
+        self.assertIn(assigned["id"], [item["id"] for item in self.call("GET", "/api/notifications")["items"]])
+        for _ in range(2):
+            self.assertEqual(self.call("DELETE", dismiss)["unread"], 0)
+        self.assertNotIn(assigned["id"], [item["id"] for item in self.call("GET", "/api/notifications")["items"]])
         self.assertFalse(self.call("POST", watch, {"watching": False})["watching"])
         self.cookie = "sso.test"
         snapshot = self.call("GET", "/api/boards/" + self.board)

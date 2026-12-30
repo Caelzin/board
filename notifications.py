@@ -120,6 +120,14 @@ def summary(db, account):
 
 
 def inbox(db, account, method, query, body):
+    if method == "DELETE":
+        if query.keys() != {"id"} or len(query["id"]) != 1:
+            raise ValueError()
+        ident = int(query["id"][0])
+        if not 0 < ident < 2**63:
+            raise ValueError()
+        db.execute("DELETE FROM notifications WHERE account=? AND id=?", (account, ident))
+        return 200, summary(db, account)
     if method == "POST":
         if body.keys() == {"id"} and type(body["id"]) is int:
             db.execute("UPDATE notifications SET seen=1 WHERE account=? AND id=?", (account, body["id"]))
