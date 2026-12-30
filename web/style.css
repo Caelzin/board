@@ -117,9 +117,10 @@ main:has(.scroller) { padding-inline-end: 0; padding-bottom: 0; }
 .completed-preview-group { display: grid; gap: .3rem; min-width: 0; }
 .completed-subtask-preview { margin-inline-start: .35rem; padding-block: .3rem; }
 .lane-heading { grid-column: 1 / -1; border-top: 1px solid var(--line); min-width: 0; min-height: 1.4rem; }
-.lane-caption { position: sticky; left: .4rem; width: max-content; max-width: calc(100cqw - .8rem); display: flex; align-items: flex-start; gap: .2rem; min-height: 1.5rem; padding: .15rem .45rem; color: var(--muted); background: var(--canvas); }
+.lane-caption { position: sticky; left: .4rem; width: max-content; max-width: calc(100cqw - .8rem); display: flex; align-items: center; gap: .2rem; min-height: 1.5rem; padding: .15rem .45rem; color: var(--muted); background: var(--canvas); }
 .lane-caption h2 { min-width: 0; font-size: .72rem; font-weight: 500; overflow-wrap: anywhere; }
-.lane-caption .board-group-menu-button { flex: none; min-width: 1.5rem; min-height: 1.3rem; padding: 0 .2rem; font-size: 1rem; }
+.lane-caption .board-group-menu-button { flex: none; min-width: 1.4rem; min-height: 1.2rem; padding: 0; font-size: 1rem; line-height: 1; }
+.lane-caption .board-group-menu-button:hover { border-color: transparent; }
 .cell { min-height: 5rem; display: flex; flex-direction: column; gap: .5rem; padding: .25rem .7rem .75rem; }
 @media (hover: hover) and (pointer: fine) {
   .cell:not(:hover) .add-card:not(:focus-visible) { opacity: 0; pointer-events: none; }
@@ -313,7 +314,7 @@ summary { cursor: pointer; }
 .android .toolbar h1 { width: 100%; margin: 0; font-size: 1.2rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .android .icon-button { min-width: 2.75rem; min-height: 2.75rem; }
 .android .column-tools .icon-button { min-width: 1.65rem; min-height: 1.65rem; }
-.android .lane-caption .board-group-menu-button { min-width: 1.5rem; min-height: 1.3rem; }
+.android .lane-caption .board-group-menu-button { min-width: 1.4rem; min-height: 1.2rem; }
 .android .column-add { min-width: 1.65rem; min-height: 1.65rem; padding: 0 .2rem; border: 0; color: var(--accent); }
 .android .column-add:not(:disabled):hover { background: transparent; color: var(--accent); }
 .android .empty-board { margin: 1rem; color: var(--muted); }
