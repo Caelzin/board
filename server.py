@@ -733,7 +733,7 @@ class Handler(BaseHTTPRequestHandler):
                 "columns": [{"id": "todo", "title": "Сделать"},
                             {"id": "__completed__", "title": "Завершено", "completed": True}],
                 "columnVersion": 1,
-                "lanes": [{"id": "main", "title": ""}],
+                "lanes": [{"id": "main", "title": "Основной"}],
                 "cards": [],
             }
             if not valid_board(content):
@@ -811,6 +811,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
             if upgrade_draft:
                 migrate_columns(content, original.get("legacyCompletedId", "__completed__"))
+            unnamed_lanes = {lane["id"] for lane in original.get("lanes", []) if not lane.get("title", "").strip()}
+            if any(not lane.get("title", "").strip() and lane["id"] not in unnamed_lanes for lane in content["lanes"]):
+                return 400, {"error": "Укажи название лайна"}
             allowed = {row["owner"], *(member["name"] for member in board_members(db, ident))}
             previous = {card["id"]: card for card in original.get("cards", [])}
             retained = {card["id"] for card in content["cards"]}

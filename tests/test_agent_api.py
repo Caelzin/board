@@ -203,6 +203,23 @@ class PersonalAPI(unittest.TestCase):
         self.call("DELETE", "/api/boards/" + other, {})
         self.assertEqual(self.call("GET", inbox)["items"], [])
 
+    def test_lane_names(self):
+        url = "/api/boards/" + self.board
+        snapshot = self.call("GET", url)
+        content = snapshot["content"]
+        self.assertTrue(content["lanes"][0]["title"].strip())
+        content["lanes"].append({"id": "new", "title": "   "})
+        draft = {"revision": snapshot["revision"], "content": content}
+        self.call("PUT", url, draft, status=400)
+        content["lanes"][1]["title"] = "Second"
+        draft["revision"] = self.call("PUT", url, draft)["revision"]
+        content["lanes"][0]["title"] = ""
+        self.call("PUT", url, draft, status=400)
+        with server.database() as db:
+            db.execute("UPDATE boards SET content=? WHERE id=?", (json.dumps(content), self.board))
+        content["title"] = "Edited legacy board"
+        self.call("PUT", url, draft)
+
     def test_access(self):
         base = "/api/v1/boards"
         self.call("GET", base, status=401, session=True)

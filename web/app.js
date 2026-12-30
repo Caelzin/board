@@ -24,8 +24,16 @@ let draftBlocked = false;
 let draftConflict = null;
 let offlineReady = false;
 let drag = null;
+let suppressColumnDragClick = false;
 let creationDraft = null;
 const boardSortables = [];
+workspace.addEventListener("pointerdown", () => { suppressColumnDragClick = false; }, true);
+workspace.addEventListener("click", event => {
+  if (!suppressColumnDragClick || !event.detail) return;
+  suppressColumnDragClick = false;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
 let signingOut = false;
 let mobileView = null;
 let ssoAvailable = false;
@@ -1584,7 +1592,10 @@ function boardSortable(list, options, drop) {
     ...sortableMotion,
     onChoose: () => { drag = options.group; },
     onUnchoose: () => { drag = null; },
-    onStart: () => { workspace.dataset.moving = options.group; },
+    onStart: () => {
+      workspace.dataset.moving = options.group;
+      if (options.group === "board-columns") suppressColumnDragClick = true;
+    },
     onEnd: event => {
       delete workspace.dataset.moving;
       if (event.originalEvent?.type.endsWith("cancel")) {
@@ -1819,12 +1830,14 @@ function drawerButton() {
   return trigger;
 }
 
-function laneSeparator(lane) {
+function laneSeparator(lane, showTitle) {
   const row = element("div", "", "lane-heading");
   row.boardPlacement = { lane: lane.id };
   const caption = element("div", "", "lane-caption");
   const title = lane.title?.trim();
-  if (title || canEdit()) caption.append(element("h2", title ? lane.title : "Без названия", "group-drag-handle"));
+  if (showTitle && (title || canEdit())) {
+    caption.append(element("h2", title ? lane.title : "Без названия", "group-drag-handle"));
+  }
   if (canEdit()) {
     row.classList.add("editable-lane");
     row.oncontextmenu = event => {
@@ -1880,16 +1893,13 @@ function inlineCreator(text, label, position, save, className) {
   return active ? editor(creationDraft) : add;
 }
 
-function laneFooter(columns, rows) {
+function laneFooter() {
   const footer = element("div", "", "lane-footer");
   footer.append(inlineCreator("＋ Лайн", "Название лайна", { kind: "lane" }, name => {
     const lane = { id: crypto.randomUUID(), title: name };
     return change(next => {
       if (next.lanes.length >= 1000) return false;
       next.lanes.push(lane);
-    }, () => {
-      if (!footer.isConnected) return render();
-      rows.append(laneRow(columns, lane, board.content.cards, true));
     });
   }, "add-lane"));
   return footer;
@@ -1940,11 +1950,11 @@ function boardCell(column, lane, entries) {
   return cell;
 }
 
-function laneRow(columns, lane, cards, showHeading) {
+function laneRow(columns, lane, cards, showTitle) {
   const row = element("div", "", "board-lane");
   row.style.gridTemplateColumns = columnTabs ? "minmax(0, 1fr)" : columnTracks(columns);
   row.dataset.orderId = lane.id;
-  if (showHeading) row.append(laneSeparator(lane));
+  if (showTitle || canEdit()) row.append(laneSeparator(lane, showTitle));
   for (const column of columns) row.append(boardCell(column, lane, cards));
   return row;
 }
@@ -1952,7 +1962,7 @@ function laneRow(columns, lane, cards, showHeading) {
 function renderLanes(columns, lanes, cards) {
   const rows = element("div", "", "board-lanes");
   for (const lane of lanes) {
-    rows.append(laneRow(columns, lane, cards, canEdit() || lanes.length > 1 || lane.title?.trim()));
+    rows.append(laneRow(columns, lane, cards, lanes.length > 1));
   }
   sortableGroups(rows, "lanes", {
     draggable: ">.board-lane",
@@ -2002,7 +2012,7 @@ function renderTable(columns, lanes, cards) {
   const rows = renderLanes(columns, lanes, cards);
   if (addControl) rows.classList.add("with-column-add");
   grid.append(headings, rows);
-  if (canEdit()) grid.append(laneFooter(columns, rows));
+  if (canEdit()) grid.append(laneFooter());
   scroller.append(grid);
   return scroller;
 }
@@ -2081,8 +2091,17 @@ function openGroupMenu(key, group, anchor, pointer) {
     if (!lane) return ask(heading, previous, submit);
     const name = input("title", previous);
     name.removeAttribute("maxlength");
+    name.required = true;
     name.autofocus = true;
-    modal(heading, [field("Название (необязательно)", name)], data => submit(data.title.trim()));
+    modal(heading, [field("Название", name)], data => {
+      const title = data.title.trim();
+      if (!title) {
+        name.value = "";
+        name.reportValidity();
+        return false;
+      }
+      return submit(title);
+    });
   };
   const addAction = (label, action, className = "") => {
     const control = button(label, () => {
@@ -2245,7 +2264,7 @@ function renderAndroid(columns, lanes, cards) {
   const visible = selected ? [selected] : [];
   const rows = renderLanes(visible, lanes, cards);
   view.append(rows);
-  if (canEdit()) view.append(laneFooter(visible, rows));
+  if (canEdit()) view.append(laneFooter());
   requestAnimationFrame(() => {
     const active = tabs.querySelector('[aria-pressed="true"]');
     if (active && active.offsetLeft + active.offsetWidth > tabs.clientWidth) {
