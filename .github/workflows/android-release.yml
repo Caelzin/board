@@ -30,7 +30,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
       - run: ./gradlew --no-daemon assembleRelease
         working-directory: android
       - name: Verify package metadata
@@ -76,7 +78,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: board-unsigned
-      - run: sdkmanager 'build-tools;35.0.0'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'build-tools;35.0.0'
       - name: Sign and verify APK
         env:
           BOARD_KEYSTORE_BASE64: ${{ secrets.BOARD_KEYSTORE_BASE64 }}
