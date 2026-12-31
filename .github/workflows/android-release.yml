@@ -1,0 +1,125 @@
+name: Android release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Sign and publish to GitHub Releases
+        type: boolean
+        default: false
+      notes:
+        description: Release notes (optional)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - run: ./gradlew --no-daemon assembleRelease
+        working-directory: android
+      - name: Verify package metadata
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apks=(android/build/outputs/apk/release/*-release-unsigned.apk)
+          [[ "${#apks[@]}" -eq 1 && -f "${apks[0]}" ]]
+          apk="${apks[0]}"
+          package=$("$tools/aapt" dump badging "$apk" | sed -n '1p')
+          [[ "$package" == "package: name='ru.endls.board' "* ]]
+          version=$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<< "$package")
+          code=$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<< "$package")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$code" =~ ^[0-9]+$ ]]
+          gh release download --pattern 'board-*.apk' --output "$RUNNER_TEMP/previous.apk"
+          previous=$("$tools/aapt" dump badging "$RUNNER_TEMP/previous.apk" | sed -n '1p')
+          previous_code=$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<< "$previous")
+          [[ "$previous_code" =~ ^[0-9]+$ && "$code" -gt "$previous_code" ]]
+          echo "name=$version" >> "$GITHUB_OUTPUT"
+          cp "$apk" "$RUNNER_TEMP/board-release-unsigned.apk"
+      - uses: actions/upload-artifact@v4
+        if: inputs.publish
+        with:
+          name: board-unsigned
+          path: ${{ runner.temp }}/board-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: board-unsigned
+      - run: sdkmanager 'build-tools;35.0.0'
+      - name: Sign and verify APK
+        env:
+          BOARD_KEYSTORE_BASE64: ${{ secrets.BOARD_KEYSTORE_BASE64 }}
+          BOARD_KEYSTORE_PASSWORD: ${{ secrets.BOARD_KEYSTORE_PASSWORD }}
+          BOARD_KEY_ALIAS: ${{ secrets.BOARD_KEY_ALIAS }}
+          BOARD_KEY_PASSWORD: ${{ secrets.BOARD_KEY_PASSWORD }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          : "${BOARD_KEYSTORE_BASE64:?Set BOARD_KEYSTORE_BASE64 in repository secrets}"
+          : "${BOARD_KEYSTORE_PASSWORD:?Set BOARD_KEYSTORE_PASSWORD in repository secrets}"
+          : "${BOARD_KEY_ALIAS:?Set BOARD_KEY_ALIAS in repository secrets}"
+          export BOARD_KEY_PASSWORD="${BOARD_KEY_PASSWORD:-$BOARD_KEYSTORE_PASSWORD}"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          keystore=$(mktemp)
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$BOARD_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          "$tools/zipalign" -f -P 16 4 board-release-unsigned.apk aligned.apk
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$BOARD_KEY_ALIAS" \
+            --ks-pass env:BOARD_KEYSTORE_PASSWORD --key-pass env:BOARD_KEY_PASSWORD \
+            --out "board-$VERSION.apk" aligned.apk
+          certificates=$("$tools/apksigner" verify --print-certs "board-$VERSION.apk")
+          fingerprint=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$certificates")
+          expected=558584589ff78c8d5e0e900c722ed2b22a1ca75abfca2eeeeb44e5887cacc014
+          if [[ "$fingerprint" != "$expected" ]]; then
+            echo "::error::The signing key does not match the certificate of the installed Boards app."
+            exit 1
+          fi
+      - name: Publish and verify GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          apk="board-$VERSION.apk"
+          options=(--generate-notes)
+          if [[ -n "$RELEASE_NOTES" ]]; then
+            printf '%s\n' "$RELEASE_NOTES" > "$RUNNER_TEMP/board-release-notes.md"
+            options=(--notes-file "$RUNNER_TEMP/board-release-notes.md")
+          fi
+          gh release create "v$VERSION" "$apk" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Доски для Android $VERSION" "${options[@]}"
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$apk" --output "$RUNNER_TEMP/published.apk"
+          cmp "$apk" "$RUNNER_TEMP/published.apk"
