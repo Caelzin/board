@@ -1,6 +1,7 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="ru.endls.board" android:versionCode="6" android:versionName="0.1.5">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="ru.endls.board" android:versionCode="9" android:versionName="0.3.0">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <application android:label="Доски" android:icon="@mipmap/ic_launcher" android:allowBackup="false" android:usesCleartextTraffic="false" android:enableOnBackInvokedCallback="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".BoardActivity" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustResize">
             <intent-filter>

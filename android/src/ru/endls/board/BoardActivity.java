@@ -1,13 +1,20 @@
 package ru.endls.board;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.ActivityNotFoundException;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.util.Base64;
 import android.webkit.CookieManager;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -17,6 +24,7 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 import android.view.View;
 import android.view.WindowInsets;
 import java.nio.charset.StandardCharsets;
@@ -27,20 +35,30 @@ import java.security.SecureRandom;
 public final class BoardActivity extends Activity {
     private static final String HOST = "board.endls.ru";
     private static final String HOME = "https://" + HOST + "/";
+    private static final int PICK_FILE = 1;
+    private static final int DOWNLOAD_PERMISSION = 2;
     private WebView board;
+    private ValueCallback<Uri[]> fileSelection;
+    private DownloadManager.Request pendingDownload;
+    private String pendingDownloadName;
     private LinearLayout error;
     private String exchangingVerifier;
 
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            getWindow().setStatusBarColor(Color.TRANSPARENT);
+            getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        }
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(246, 247, 244));
         getWindow().getDecorView().setSystemUiVisibility(
             View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         );
         root.setOnApplyWindowInsetsListener((view, insets) -> {
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
+            if (Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets edges = insets.getInsets(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime()
                 );
@@ -52,11 +70,26 @@ public final class BoardActivity extends Activity {
         board = new WebView(this);
         board.getSettings().setJavaScriptEnabled(true);
         board.getSettings().setDomStorageEnabled(true);
-        board.getSettings().setUserAgentString(board.getSettings().getUserAgentString() + " EndlsBoard/2 BoardTable/1");
         board.getSettings().setAllowFileAccess(false);
-        board.getSettings().setAllowContentAccess(false);
         CookieManager.getInstance().setAcceptThirdPartyCookies(board, false);
-        board.setWebChromeClient(new WebChromeClient());
+        board.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> result,
+                                             FileChooserParams params) {
+                if (!isBoardUrl(view.getUrl() == null ? null : Uri.parse(view.getUrl()))) return false;
+                if (fileSelection != null) fileSelection.onReceiveValue(null);
+                fileSelection = result;
+                try {
+                    startActivityForResult(params.createIntent(), PICK_FILE);
+                } catch (ActivityNotFoundException failure) {
+                    fileSelection = null;
+                    result.onReceiveValue(null);
+                    message("Нет приложения для выбора файла");
+                }
+                return true;
+            }
+        });
+        board.setDownloadListener(this::download);
         root.addView(board);
 
         error = new LinearLayout(this);
@@ -78,8 +111,8 @@ public final class BoardActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
-                if (isBoardUrl(url) && !"/openapi.json".equals(url.getPath())) {
-                    if (request.isForMainFrame() && "/sso/android/start".equals(url.getPath())) {
+                if (isBoardUrl(url)) {
+                    if (request.isForMainFrame() && "/sso/login".equals(url.getPath())) {
                         beginSignIn();
                         return true;
                     }
@@ -89,8 +122,7 @@ public final class BoardActivity extends Activity {
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, url));
                     } catch (ActivityNotFoundException failure) {
-                        android.widget.Toast.makeText(BoardActivity.this, "Нет браузера для открытия ссылки",
-                            android.widget.Toast.LENGTH_SHORT).show();
+                        message("Нет браузера для открытия ссылки");
                     }
                 }
                 return true;
@@ -122,7 +154,91 @@ public final class BoardActivity extends Activity {
                 });
             }
         });
-        if ((state == null || board.restoreState(state) == null) && !finishSignIn(getIntent())) load();
+        if (state == null || board.restoreState(state) == null) {
+            if (!finishSignIn(getIntent())) load();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != PICK_FILE || fileSelection == null) return;
+        ValueCallback<Uri[]> result = fileSelection;
+        fileSelection = null;
+        Uri[] files = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+        if (files != null) {
+            for (Uri file : files) {
+                if (!"content".equals(file.getScheme())) {
+                    result.onReceiveValue(null);
+                    return;
+                }
+            }
+        }
+        result.onReceiveValue(files);
+    }
+
+    private void download(String address, String agent, String disposition, String type, long length) {
+        Uri url = Uri.parse(address);
+        if (!isBoardUrl(url) || !"/api/storage/".equals(url.getPath())) return;
+        try {
+            DownloadManager.Request request = new DownloadManager.Request(url);
+            String cookies = CookieManager.getInstance().getCookie(address);
+            if (cookies != null) request.addRequestHeader("Cookie", cookies);
+            if (agent != null) request.addRequestHeader("User-Agent", agent);
+            String name = downloadName(address, disposition, type);
+            request.setTitle(name);
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            if (Build.VERSION.SDK_INT < 29 &&
+                checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                if (pendingDownload == null) {
+                    pendingDownload = request;
+                    pendingDownloadName = name;
+                    requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, DOWNLOAD_PERMISSION);
+                }
+                return;
+            }
+            enqueueDownload(request, name);
+        } catch (RuntimeException failure) {
+            message("Не удалось скачать файл");
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code != DOWNLOAD_PERMISSION || pendingDownload == null) return;
+        DownloadManager.Request request = pendingDownload;
+        String name = pendingDownloadName;
+        pendingDownload = null;
+        pendingDownloadName = null;
+        if (results.length == 0 || results[0] != PackageManager.PERMISSION_GRANTED) {
+            message("Для скачивания файла нужен доступ к «Загрузкам»");
+            return;
+        }
+        enqueueDownload(request, name);
+    }
+
+    private static String downloadName(String address, String disposition, String type) {
+        // The storage endpoint sends an RFC 5987 filename. Older WebViews ignore it.
+        String prefix = "attachment; filename*=UTF-8''";
+        String name = disposition != null && disposition.startsWith(prefix)
+            ? Uri.decode(disposition.substring(prefix.length()))
+            : URLUtil.guessFileName(address, disposition, type);
+        name = name.replace('/', '_').replace('\\', '_').replaceAll("\\p{Cntrl}", "_");
+        return name.isEmpty() || ".".equals(name) || "..".equals(name) ? "download" : name;
+    }
+
+    private void enqueueDownload(DownloadManager.Request request, String name) {
+        try {
+            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
+            getSystemService(DownloadManager.class).enqueue(request);
+        } catch (RuntimeException failure) {
+            message("Не удалось скачать файл");
+        }
+    }
+
+    private void message(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
     }
 
     private boolean isBoardUrl(Uri url) {
@@ -184,7 +300,10 @@ public final class BoardActivity extends Activity {
     @Override
     public void onBackPressed() {
         board.evaluateJavascript("Boolean(window.closeBoardOverlay && window.closeBoardOverlay())", result -> {
-            if (!"true".equals(result)) super.onBackPressed();
+            if (isDestroyed()) return;
+            if ("true".equals(result)) return;
+            if (board.canGoBack()) board.goBack();
+            else super.onBackPressed();
         });
     }
 
@@ -192,6 +311,14 @@ public final class BoardActivity extends Activity {
     protected void onPause() {
         super.onPause();
         CookieManager.getInstance().flush();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (fileSelection != null) fileSelection.onReceiveValue(null);
+        ((FrameLayout) board.getParent()).removeView(board);
+        board.destroy();
+        super.onDestroy();
     }
 
     @Override
